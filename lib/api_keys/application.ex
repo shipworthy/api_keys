@@ -7,6 +7,10 @@ defmodule ApiKeys.Application do
 
   @impl true
   def start(_type, _args) do
+    # A prefix that is empty or not a string raises here, before anything is started, so a
+    # host with a mistyped prefix does not boot. It is read again on every call that uses it.
+    ApiKeys.Prefix.fetch!()
+
     # The package owns its database: it starts its own repo and brings the schema up to
     # date at boot, so a host adds nothing to its supervision tree or its migrations.
     children = [

@@ -115,6 +115,93 @@ defmodule ApiKeys.SchemaTest do
     end
   end
 
+  describe "the state that applies to a key" do
+    @now 1_800_000_000
+
+    test "is the stored state for a key that never expires" do
+      for state <- [:active, :suspended, :retired] do
+        assert Key.applied_state(%Key{state: state, expires_at: nil}, @now) == state
+      end
+    end
+
+    test "a key works through its expiry second and is expired after it" do
+      assert Key.applied_state(%Key{state: :active, expires_at: @now + 1}, @now) == :active
+      assert Key.applied_state(%Key{state: :active, expires_at: @now}, @now) == :active
+      assert Key.applied_state(%Key{state: :active, expires_at: @now - 1}, @now) == :expired
+    end
+
+    test "expired wins over suspended" do
+      assert Key.applied_state(%Key{state: :suspended, expires_at: @now}, @now) == :suspended
+      assert Key.applied_state(%Key{state: :suspended, expires_at: @now - 1}, @now) == :expired
+    end
+
+    test "retired wins over expired" do
+      assert Key.applied_state(%Key{state: :retired, expires_at: @now - 1}, @now) == :retired
+    end
+  end
+
+  describe "the name and description changeset" do
+    defp name_errors(name) do
+      Keyword.get_values(Key.changeset(%Key{}, name, "").errors, :name)
+    end
+
+    test "trims the name and keeps the description as given" do
+      changeset = Key.changeset(%Key{}, "  sensor \n", "  on the roof  ")
+
+      assert changeset.valid?
+      assert changeset.changes == %{name: "sensor", description: "  on the roof  "}
+    end
+
+    test "keeps a description of spaces" do
+      changeset = Key.changeset(%Key{}, "sensor", "   ")
+
+      assert changeset.valid?
+      assert changeset.changes.description == "   "
+    end
+
+    test "refuses a name that is blank once trimmed" do
+      for name <- ["", "   ", "\t\n"] do
+        refute Key.changeset(%Key{}, name, "").valid?
+      end
+    end
+
+    test "counts the name's code points, on the trimmed name" do
+      assert Key.changeset(%Key{}, String.duplicate("a", 50), "").valid?
+      assert Key.changeset(%Key{}, " " <> String.duplicate("a", 50) <> " ", "").valid?
+      assert Key.changeset(%Key{}, String.duplicate("é", 25), "").valid?
+
+      refute Key.changeset(%Key{}, String.duplicate("a", 51), "").valid?
+      refute Key.changeset(%Key{}, String.duplicate("é", 25) <> "́", "").valid?
+    end
+
+    test "refuses a name with a control character" do
+      for name <- ["sen\0sor", "sen\nsor", "sen\tsor", "\e[31msensor", "sen\x7Fsor"] do
+        assert [{"must not contain control characters", _}] = name_errors(name)
+      end
+    end
+
+    test "accepts a name whose only control characters are whitespace at the ends" do
+      changeset = Key.changeset(%Key{}, "\tsensor\r\n", "")
+
+      assert changeset.valid?
+      assert changeset.changes.name == "sensor"
+    end
+
+    test "refuses a name that is not a string of valid UTF-8" do
+      for name <- [nil, 123, :sensor, <<0xFF>>] do
+        assert [{"must be a string of valid UTF-8", _}] = name_errors(name)
+      end
+    end
+
+    test "has no changes when the name, once trimmed, and the description match the key's" do
+      key = %Key{name: "sensor", description: "on the roof"}
+      changeset = Key.changeset(key, " sensor ", "on the roof")
+
+      assert changeset.valid?
+      assert changeset.changes == %{}
+    end
+  end
+
   describe "api_key_events" do
     test "an event gets an integer id and an epoch-second time, and no updated time" do
       before = System.os_time(:second)
