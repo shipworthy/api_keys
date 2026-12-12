@@ -99,7 +99,13 @@ defmodule ApiKeys.SchemaTest do
     end
 
     test "a name is required" do
-      assert_raise Postgrex.Error, ~r/not_null_violation/, fn -> insert_key!(name: nil) end
+      # The database refuses it, and each adapter raises its own error for that:
+      # "not_null_violation" on PostgreSQL, "NOT NULL constraint failed" on SQLite.
+      # Both name the column: `column "name"` and `api_keys.name`.
+      message = Exception.message(catch_error(insert_key!(name: nil)))
+
+      assert message =~ ~r/not[_ ]null/i
+      assert message =~ ~r/column "name"|api_keys\.name/
     end
 
     test "the secret hash stays out of an inspected key" do

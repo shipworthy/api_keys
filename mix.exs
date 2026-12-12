@@ -28,6 +28,12 @@ defmodule ApiKeys.MixProject do
     [
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ecto_sql, "~> 3.10"},
+      # SQLite is optional: a host that wants it adds ecto_sqlite3 to its own dependencies.
+      {:ecto_sqlite3, ">= 0.17.4 and < 1.0.0", optional: true},
+      # exqlite comes in with ecto_sqlite3. This entry only sets a floor for it, the one
+      # nopass uses, which its README gives as the first version to read
+      # default_transaction_mode. That has not been checked here.
+      {:exqlite, ">= 0.27.0", optional: true},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
       {:jason, "~> 1.4"},
       {:postgrex, "~> 0.17"}
