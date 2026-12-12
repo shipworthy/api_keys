@@ -7,6 +7,10 @@ defmodule ApiKeys.MixProject do
       version: "0.1.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
+      test_coverage: [
+        summary: [threshold: 90],
+        ignore_modules: [ApiKeys.Repo]
+      ],
       deps: deps()
     ]
   end
@@ -23,7 +27,10 @@ defmodule ApiKeys.MixProject do
   defp deps do
     [
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
-      {:ex_doc, "~> 0.40", only: :dev, runtime: false}
+      {:ecto_sql, "~> 3.10"},
+      {:ex_doc, "~> 0.40", only: :dev, runtime: false},
+      {:jason, "~> 1.4"},
+      {:postgrex, "~> 0.17"}
     ]
   end
 end

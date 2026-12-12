@@ -2,13 +2,14 @@
 	all \
 	build \
 	build-docs \
+	db-setup \
 	deps-get \
 	format \
 	format-check \
 	lint \
 	test
 
-all: build format-check lint test
+all: build db-setup format-check lint test
 
 build:
 	mix compile --force --warnings-as-errors
@@ -16,6 +17,10 @@ build:
 
 build-docs:
 	mix docs --proglang elixir
+
+# Creates the database only. The package runs its own migrations when it starts.
+db-setup:
+	mix ecto.create
 
 deps-get:
 	mix deps.get
