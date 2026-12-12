@@ -7,13 +7,13 @@ defmodule ApiKeys.Application do
 
   @impl true
   def start(_type, _args) do
+    # The package owns its database: it starts its own repo and brings the schema up to
+    # date at boot, so a host adds nothing to its supervision tree or its migrations.
     children = [
-      # Starts a worker by calling: ApiKeys.Worker.start_link(arg)
-      # {ApiKeys.Worker, arg}
+      ApiKeys.Repo,
+      {Ecto.Migrator, repos: [ApiKeys.Repo]}
     ]
 
-    # See https://hexdocs.pm/elixir/Supervisor.html
-    # for other strategies and supported options
     opts = [strategy: :one_for_one, name: ApiKeys.Supervisor]
     Supervisor.start_link(children, opts)
   end
