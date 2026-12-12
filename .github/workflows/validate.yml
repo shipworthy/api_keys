@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   validate_changes:
-    name: Validate Changes (Elixir ${{ matrix.elixir }}, OTP ${{ matrix.otp }})
+    name: Validate Changes (Elixir ${{ matrix.elixir }}, OTP ${{ matrix.otp }}, ${{ matrix.adapter }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -25,9 +25,12 @@ jobs:
         # Keep in step with .tool-versions. mix.exs requires Elixir ~> 1.20.
         elixir: ["1.20.5"]
         otp: ["28.5"]
+        adapter: ["postgres", "sqlite"]
     services:
+      # Only the postgres leg needs it. A service whose image is an empty string is not
+      # started, so the sqlite leg runs with no PostgreSQL to reach.
       pg:
-        image: postgres:17
+        image: ${{ matrix.adapter == 'postgres' && 'postgres:17' || '' }}
         ports:
           - 5432:5432
         env:
@@ -45,15 +48,18 @@ jobs:
         with:
           elixir-version: ${{ matrix.elixir }}
           otp-version: ${{ matrix.otp }}
+      # The adapter is compiled in, so each adapter keeps its own _build.
       - name: Manage dependencies cache
         uses: actions/cache@v4
         with:
           path: |
             deps
             _build
-          key: ${{ runner.os }}-mix-${{ matrix.elixir }}-${{ matrix.otp }}-${{ hashFiles('**/mix.lock') }}
-          restore-keys: ${{ runner.os }}-mix-${{ matrix.elixir }}-${{ matrix.otp }}-
+          key: ${{ runner.os }}-mix-${{ matrix.elixir }}-${{ matrix.otp }}-${{ matrix.adapter }}-${{ hashFiles('**/mix.lock') }}
+          restore-keys: ${{ runner.os }}-mix-${{ matrix.elixir }}-${{ matrix.otp }}-${{ matrix.adapter }}-
       - name: Install dependencies
         run: mix deps.get
       - name: Validate changes
         run: make all
+        env:
+          API_KEYS_ADAPTER: ${{ matrix.adapter }}

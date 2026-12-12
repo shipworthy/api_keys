@@ -22,3 +22,6 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 api_keys-*.tar
 
+
+# SQLite database files from local runs with API_KEYS_ADAPTER=sqlite.
+/api_keys_repo.db*
