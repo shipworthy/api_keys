@@ -3,6 +3,7 @@ defmodule ApiKeys.PrefixTest do
   use ExUnit.Case, async: false
 
   alias ApiKeys.Repo
+  alias ApiKeys.Schema.Key
   alias Ecto.Adapters.SQL.Sandbox
 
   @actor "admin@example.com"
@@ -73,6 +74,16 @@ defmodule ApiKeys.PrefixTest do
       assert {:ok, verified} = ApiKeys.verify("tk_" <> random)
       assert verified.id == key.id
     end
+
+    test "starts the secret regenerate returns, and that secret verifies" do
+      {:ok, key, _secret} = ApiKeys.create(@actor, "sensor")
+      put_prefix("tk_")
+
+      assert {:ok, regenerated, secret} = ApiKeys.regenerate(@actor, key.id)
+
+      assert secret =~ ~r/\Atk_[0-9a-f]{64}\z/
+      assert ApiKeys.verify(secret) == {:ok, regenerated}
+    end
   end
 
   describe "a bad prefix" do
@@ -97,6 +108,28 @@ defmodule ApiKeys.PrefixTest do
       put_prefix("")
 
       assert_raise ArgumentError, fn -> ApiKeys.create(@actor, "") end
+    end
+
+    test "raises from regenerate, and the key keeps its secret" do
+      {:ok, key, _secret} = ApiKeys.create(@actor, "sensor")
+      row = Repo.get!(Key, key.id)
+
+      for prefix <- ["", nil, :ak_, 123, ~c"ak_"] do
+        put_prefix(prefix)
+
+        assert_raise ArgumentError, ~r/non-empty string/, fn ->
+          ApiKeys.regenerate(@actor, key.id)
+        end
+      end
+
+      assert Repo.get!(Key, key.id) == row
+    end
+
+    test "is refused by regenerate before a bad actor or an unknown id is" do
+      put_prefix("")
+
+      # A bad actor raises an ArgumentError too, so the message shows which check came first.
+      assert_raise ArgumentError, ~r/non-empty string/, fn -> ApiKeys.regenerate("", "abc") end
     end
 
     test "stops the application starting" do

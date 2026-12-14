@@ -9,8 +9,9 @@ defmodule ApiKeys do
   ## Secrets
 
   A secret is what a sender presents: a prefix followed by 64 lower-case hex characters, such
-  as `ak_3f9a…`. It is returned once, by `create/4`, and is not kept. The package stores a
-  SHA-256 hash of the part after the prefix, and that part's first 4 characters as a hint.
+  as `ak_3f9a…`. It is returned once, by `create/4` or `regenerate/2`, whichever made it, and
+  is not kept. The package stores a SHA-256 hash of the part after the prefix, and that
+  part's first 4 characters as a hint.
 
   ## The prefix
 
@@ -19,8 +20,9 @@ defmodule ApiKeys do
       config :api_keys, prefix: "ak_"
 
   It is read on every call. A prefix that is empty or not a string raises an `ArgumentError`,
-  when the application starts and from `create/4` and `verify/1`. Changing the prefix after
-  keys have been issued stops them verifying, because senders still hold the old strings.
+  when the application starts and from `create/4`, `regenerate/2` and `verify/1`. Changing
+  the prefix after keys have been issued stops them verifying, because senders still hold
+  the old strings.
 
   ## Keys
 
@@ -39,6 +41,18 @@ defmodule ApiKeys do
   Each change writes an event in the same transaction as the change, and the key's
   `updated_at` and the event carry the same time. Suspending a suspended key, or
   unsuspending an active one, succeeds and writes nothing.
+
+  ## A new secret, name or description
+
+  `regenerate/2` replaces a key's secret in place: the key keeps its id, and the old secret
+  stops verifying at once. `update/4` changes the name and the description. Both work on an
+  active or a suspended key, and neither on a retired or an expired one. Each writes an
+  event with the old and the new value, in the same transaction as the change.
+
+  Changes to one key are made one after another. A second call for the same key waits for
+  the first, then sees what it left, so an event's old value is the value that was replaced.
+  Two updates at the same moment are not merged: the later one wins. An update that changes
+  nothing succeeds and writes nothing.
   """
 
   import Ecto.Query, only: [from: 2, where: 3]
@@ -301,6 +315,97 @@ defmodule ApiKeys do
     end
   end
 
+  @doc """
+  Gives a key a new secret, and returns the key with it.
+
+  The secret is returned here and nowhere else. The old secret stops verifying when this
+  returns: there is no time in which both work. The key keeps its id, name, description,
+  state and expiry. A suspended key stays suspended, so its new secret does not verify until
+  the key is unsuspended. The key's `last_used_at` is cleared, which shows whether the new
+  secret has been picked up.
+
+  `actor` names who is making the change, and is recorded in the key's `regenerated` event
+  with the old and the new secret hint.
+
+  Answers `{:error, :not_found}` when no key has that id, which includes an id that is not a
+  UUID, `{:error, :retired}` for a retired key and `{:error, :expired}` for an expired one.
+  Nothing is written on any error, and the old secret keeps its answer.
+
+  Two calls for one key at the same moment are made one after the other. Both answer
+  `{:ok, key, secret}`, and only the later secret verifies.
+
+  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
+  byte, or is empty or only whitespace. The actor is checked before the id.
+
+  ## Examples
+
+      {:ok, key, secret} = ApiKeys.regenerate("admin@example.com", key.id)
+  """
+  @spec regenerate(String.t(), term()) ::
+          {:ok, Key.t(), String.t()} | {:error, :not_found | :retired | :expired}
+  def regenerate(actor, id) do
+    prefix = Prefix.fetch!()
+    check_actor!(actor)
+
+    # Made before the transaction, so the key is held only for the two writes.
+    random = random_part()
+    hint = binary_part(random, 0, 4)
+    fields = [secret_hash: hash(random), secret_hint: hint, last_used_at: nil]
+
+    with {:ok, id} <- cast_id(id),
+         {:ok, key} <- change_key(id, actor, :regenerated, &replace_secret(&1, fields, hint)) do
+      {:ok, key, prefix <> random}
+    end
+  end
+
+  @doc """
+  Changes a key's name and description.
+
+  Both are passed, also when only one is to change, and both follow the rules of `create/4`.
+  The name is trimmed before it is checked, compared and stored. The description is used as
+  given. `actor` names who is making the change, and is recorded in the key's `updated`
+  event, which holds the old and the new value of each field that changed.
+
+  Answers `{:ok, key}` with the key as it now is. When the name and the description are
+  those the key already has, the answer is `{:ok, key}` too: nothing is written, and the
+  key's `updated_at` stays as it was.
+
+  Answers, at the first of these that applies:
+
+  - `{:error, :not_found}` when no key has that id, which includes an id that is not a UUID
+  - `{:error, :retired}` for a retired key
+  - `{:error, :expired}` for an expired key
+  - `{:error, :invalid_name}` for a name that is not a string of valid UTF-8, or that, once
+    trimmed, is empty, is longer than 50 characters or contains a control character
+  - `{:error, :invalid_description}` for a description that is longer than 10,000
+    characters, is not a string of valid UTF-8, or contains a NUL byte
+
+  Nothing is written on any error. A retired or expired key is answered as such even when
+  the name is invalid or nothing would change.
+
+  Two calls for one key at the same moment are made one after the other, and are not
+  merged: the key ends with the name and the description of the later call, and that call's
+  event records what it replaced.
+
+  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
+  byte, or is empty or only whitespace. The actor is checked before the id, the name and the
+  description.
+
+  ## Examples
+
+      {:ok, key} = ApiKeys.update("admin@example.com", key.id, "roof sensor", key.description)
+  """
+  @spec update(String.t(), term(), String.t(), String.t()) ::
+          {:ok, Key.t()}
+          | {:error, :not_found | :retired | :expired | :invalid_name | :invalid_description}
+  def update(actor, id, name, description) do
+    check_actor!(actor)
+
+    with {:ok, id} <- cast_id(id) do
+      change_key(id, actor, :updated, &edit(&1, name, description))
+    end
+  end
+
   # Ids arrive from URLs, so one that is not a UUID is ordinary input: it is answered like an
   # id that matches no key, and never reaches a query.
   defp cast_id(id) do
@@ -383,6 +488,104 @@ defmodule ApiKeys do
       %Key{state: :retired} -> {:error, :retired}
       %Key{} -> {:error, :invalid_reason}
     end
+  end
+
+  # A change that depends on what the key holds: regenerate/2 and update/4. Both need the
+  # key's values before they change them, for the event's "from" and, in update/4, to see
+  # whether anything differs. The key is taken first, then `decide` is asked what to do with
+  # it, then the change and its event are written, all in one transaction. The clock is read
+  # once, for the expiry condition, the key's updated time and the event's time.
+  defp change_key(id, actor, action, decide) do
+    now = now()
+    open = open_key(id, now)
+
+    # This update changes nothing: it sets updated_at to itself. It is here for the row
+    # lock, which PostgreSQL holds until the transaction ends, so that the row it returns is
+    # still the row when the write below runs. A second call on the same key waits here,
+    # then sees what the first left. Without it another call could commit between a read
+    # and the write, and an event's "from" would not be the value replaced. SQLite holds
+    # the write lock for the whole transaction anyway, and runs this for the row it returns.
+    lock = from k in open, update: [set: [updated_at: k.updated_at]]
+
+    {:ok, answer} =
+      Repo.transaction(fn ->
+        case Repo.update_all(lock, []) do
+          {1, [key]} -> carry_out(decide.(key), key, open, action, actor, now)
+          {0, []} -> refused(Repo.get(Key, id), now)
+        end
+      end)
+
+    answer
+  end
+
+  # The key with that id, if it may be changed: it is neither retired nor expired. A key
+  # works through its expires_at second, as in Key.applied_state/2. The select makes an
+  # update return the row, through RETURNING, on both databases.
+  defp open_key(id, now) do
+    from k in Key,
+      where: k.id == ^id and k.state != ^:retired,
+      where: is_nil(k.expires_at) or k.expires_at >= ^now,
+      select: k
+  end
+
+  # What `decide` answered for the key that is held: an error, nothing to change, or the
+  # columns to set and the event's details.
+  defp carry_out({:error, _reason} = error, _key, _open, _action, _actor, _now), do: error
+
+  # Nothing was written, so the transaction commits with nothing in it.
+  defp carry_out(:unchanged, key, _open, _action, _actor, now), do: {:ok, returned(key, now)}
+
+  defp carry_out({:write, fields, details}, _key, open, action, actor, now) do
+    # The write repeats the conditions of the no-op update, not retired and not expired, and
+    # must change exactly one row. While the key is held they cannot fail. They are here for
+    # the day the no-op update is taken out as dead code: a write that then found the key
+    # retired would change no row, this match would fail, and the call would raise and roll
+    # back. Without them it would change a retired key. There is no answer for "no row",
+    # because only broken code can get there.
+    {1, [key]} = Repo.update_all(open, set: fields ++ [updated_at: now])
+    insert_event!(key, action, actor, details, now)
+    {:ok, returned(key, now)}
+  end
+
+  # The answer when the no-op update matched no row, from the key read just afterwards. The
+  # key is missing, retired or expired. All three are permanent, so the read cannot find
+  # anything else, and there is no other clause.
+  defp refused(nil, _now), do: {:error, :not_found}
+
+  defp refused(key, now) do
+    case Key.applied_state(key, now) do
+      :retired -> {:error, :retired}
+      :expired -> {:error, :expired}
+    end
+  end
+
+  # regenerate/2 always writes. The event is written even when the new hint equals the old
+  # one, once in 65,536 times: the hash changed all the same.
+  defp replace_secret(key, fields, hint) do
+    {:write, fields, %{"secret_hint" => %{"from" => key.secret_hint, "to" => hint}}}
+  end
+
+  # What update/4 does with the key it holds. The changeset is built on the stored row, so
+  # its changes are the fields that differ, with the name already trimmed, and are empty when
+  # nothing differs. Its errors are read before its changes: a bad description is left out
+  # of the changes, and would otherwise look like one that did not differ.
+  defp edit(key, name, description) do
+    changeset = Key.changeset(key, name, description)
+
+    with :ok <- check_fields(changeset) do
+      if changeset.changes == %{} do
+        :unchanged
+      else
+        {:write, Keyword.new(changeset.changes), edit_details(key, changeset.changes)}
+      end
+    end
+  end
+
+  # Each changed field with the value it replaced, taken from the row that is held.
+  defp edit_details(key, changes) do
+    Map.new(changes, fn {field, to} ->
+      {Atom.to_string(field), %{"from" => Map.fetch!(key, field), "to" => to}}
+    end)
   end
 
   # An actor names who made a change, so an empty one defeats the audit trail. It is stored

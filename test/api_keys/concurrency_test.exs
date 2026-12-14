@@ -8,8 +8,13 @@ defmodule ApiKeys.ConcurrencyTest do
   #
   # Not async: other tests count rows before and after a call, and would see these.
   #
-  # These are tests of odds, not proofs. Each assertion holds for every order the calls can
-  # run in, so a test passes if the tasks happen not to overlap.
+  # There are two kinds of test here. Those under "one call held open" keep the first call's
+  # transaction open while a second call is made. On PostgreSQL the first is released only
+  # once the second has been seen waiting behind it, so the two overlap on every run. On
+  # SQLite that is not shown: the second cannot begin until the first commits, and the two
+  # may simply run one after the other. The others release twenty tasks together, and are
+  # tests of odds, not proofs: each assertion holds for every order the calls can run in, so
+  # a test passes if the tasks happen not to overlap.
   use ExUnit.Case, async: false
 
   import Ecto.Query
@@ -26,7 +31,7 @@ defmodule ApiKeys.ConcurrencyTest do
   # SQLite that transaction would hold the write lock until the tasks gave up waiting.
   setup do
     before = unboxed(&row_counts/0)
-    {:ok, key, _secret} = unboxed(fn -> ApiKeys.create(@actor, "sensor") end)
+    {:ok, key, secret} = unboxed(fn -> ApiKeys.create(@actor, "sensor") end)
 
     # on_exit runs in a process of its own, so it takes a real connection too. The events go
     # first: a key with events cannot be deleted. The counts show nothing is left behind.
@@ -41,7 +46,7 @@ defmodule ApiKeys.ConcurrencyTest do
       end)
     end)
 
-    %{key: key}
+    %{key: key, secret: secret}
   end
 
   # Runs the function on a real connection, outside the sandbox.
@@ -72,6 +77,109 @@ defmodule ApiKeys.ConcurrencyTest do
   end
 
   defp stored(key), do: unboxed(fn -> Repo.get!(Key, key.id) end)
+
+  defp events_of(key, action), do: Enum.filter(events_of(key), &(&1.action == action))
+
+  defp verify(secret), do: unboxed(fn -> ApiKeys.verify(secret) end)
+
+  defp sha256_hex(text), do: Base.encode16(:crypto.hash(:sha256, text), case: :lower)
+
+  # Read from configuration, not from ApiKeys.Repo.__adapter__/0, which the compiler knows
+  # the one answer of.
+  defp postgres?, do: Application.get_env(:api_keys, :adapter) != Ecto.Adapters.SQLite3
+
+  # Asserts that the events are a chain: the first starts from `original`, and each of the
+  # others from the value the one before it left. Answers the value the last one left, which
+  # is `original` when there are no events.
+  defp assert_chain(events, field, original) do
+    froms = Enum.map(events, & &1.details[field]["from"])
+    tos = Enum.map(events, & &1.details[field]["to"])
+
+    assert froms == Enum.drop([original | tos], -1)
+    List.last([original | tos])
+  end
+
+  # Makes the call `first` and keeps its transaction open, makes the call `second` behind
+  # it, then lets the first commit. Answers what the two calls returned, as {first, second}.
+  #
+  # On PostgreSQL the first is released only once the second has been seen waiting for it,
+  # so the two overlap on every run. On SQLite there is nothing to see and no need: the
+  # first holds the database's write lock, so the second cannot begin its transaction until
+  # the first commits.
+  defp held(first, second) do
+    test = self()
+    holder = Task.async(fn -> unboxed(fn -> hold(test, first) end) end)
+
+    # A first call that never returns fails the test here.
+    assert_receive {:holding, _answer}, 5_000
+
+    # The release is sent from the `after`, and only from there, so the first transaction
+    # is told to end however the `try` ends. Left open, it would keep its lock, and the
+    # module's cleanup would wait behind it. The `after` does not await: a task can be
+    # awaited once.
+    waiter =
+      try do
+        waiter = Task.async(fn -> unboxed(fn -> behind(test, second) end) end)
+        if postgres?(), do: assert_waiting()
+        waiter
+      after
+        send(holder.pid, :release)
+      end
+
+    # Longer than SQLite's busy timeout of 5 seconds.
+    [first_answer, second_answer] = Task.await_many([holder, waiter], 15_000)
+    {first_answer, second_answer}
+  end
+
+  # The package's own transaction joins this one, so the call returns with its lock still
+  # held. The lock goes when this function ends and the outer transaction commits.
+  defp hold(test, first) do
+    {:ok, answer} =
+      Repo.transaction(fn ->
+        answer = first.()
+        send(test, {:holding, answer})
+
+        receive do
+          :release -> answer
+        end
+      end)
+
+    answer
+  end
+
+  # On PostgreSQL the task says which backend it is before it calls, so the test can ask
+  # whether that backend is waiting. Inside unboxed/1 a task keeps one connection for all
+  # its queries, so the backend that reports is the one that then waits.
+  defp behind(test, second) do
+    if postgres?() do
+      %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+      send(test, {:backend, backend})
+    end
+
+    second.()
+  end
+
+  # Asks, on a connection of the test's own, whether the second call's backend is waiting
+  # for a lock, again and again until it is or 5 seconds have passed. The query is its own
+  # pause: there is no sleep between tries.
+  defp assert_waiting do
+    assert_receive {:backend, backend}, 5_000
+    deadline = System.monotonic_time(:millisecond) + 5_000
+
+    assert unboxed(fn -> waiting?(backend, deadline) end),
+           "the second call was never seen waiting for the first"
+  end
+
+  defp waiting?(backend, deadline) do
+    %{rows: [[waiting]]} =
+      Repo.query!("SELECT cardinality(pg_blocking_pids($1)) > 0", [backend])
+
+    cond do
+      waiting -> true
+      System.monotonic_time(:millisecond) > deadline -> false
+      true -> waiting?(backend, deadline)
+    end
+  end
 
   test "twenty suspends of one key at once write one event", %{key: key} do
     answers = race(List.duplicate(fn -> ApiKeys.suspend(@actor, key.id) end, 20))
@@ -124,5 +232,271 @@ defmodule ApiKeys.ConcurrencyTest do
 
     last_state = if List.last(changes) == :suspended, do: :suspended, else: :active
     assert stored(key).state == last_state
+  end
+
+  # update/4 and regenerate/2 look at a key and then change it. Each begins with an update
+  # that changes nothing and takes the key's row lock, so a second call waits for the first
+  # and then sees what it left. With a plain read in its place, every test in this block
+  # fails on PostgreSQL: the second call reads the key as it was before the first.
+  describe "one call held open, and a second behind it:" do
+    test "a rename behind a rename starts from the name the first one left", %{key: key} do
+      {first, second} =
+        held(
+          fn -> ApiKeys.update(@actor, key.id, "roof", "") end,
+          fn -> ApiKeys.update(@actor, key.id, "mast", "") end
+        )
+
+      assert {:ok, %Key{name: "roof"}} = first
+      assert {:ok, %Key{name: "mast"}} = second
+
+      assert [first_event, second_event] = events_of(key, :updated)
+      assert first_event.details == %{"name" => %{"from" => "sensor", "to" => "roof"}}
+      assert second_event.details == %{"name" => %{"from" => "roof", "to" => "mast"}}
+      assert stored(key).name == "mast"
+    end
+
+    test "a rename behind the same rename finds nothing to change", %{key: key} do
+      rename = fn -> ApiKeys.update(@actor, key.id, "roof", "") end
+
+      {first, second} = held(rename, rename)
+
+      assert {:ok, %Key{name: "roof"}} = first
+      assert first == second
+
+      assert [event] = events_of(key, :updated)
+      assert event.details == %{"name" => %{"from" => "sensor", "to" => "roof"}}
+    end
+
+    test "an update behind a rename is not merged with it: the later one wins", %{key: key} do
+      # The second caller read the key before the rename, and sends the old name back with
+      # its new description.
+      {first, second} =
+        held(
+          fn -> ApiKeys.update(@actor, key.id, "roof", "") end,
+          fn -> ApiKeys.update(@actor, key.id, "sensor", "on the mast") end
+        )
+
+      assert {:ok, %Key{name: "roof", description: ""}} = first
+      assert {:ok, %Key{name: "sensor", description: "on the mast"} = returned} = second
+      assert returned == %{stored(key) | secret_hash: nil}
+
+      # Its event says what it replaced: the name the rename had just set.
+      assert [_first_event, second_event] = events_of(key, :updated)
+
+      assert second_event.details == %{
+               "name" => %{"from" => "roof", "to" => "sensor"},
+               "description" => %{"from" => "", "to" => "on the mast"}
+             }
+    end
+
+    test "an update behind a retire is refused, and changes nothing", %{key: key} do
+      {first, second} =
+        held(
+          fn -> ApiKeys.retire(@actor, key.id, "contract ended") end,
+          fn -> ApiKeys.update(@actor, key.id, "roof", "") end
+        )
+
+      assert {:ok, %Key{state: :retired} = retired} = first
+      assert second == {:error, :retired}
+
+      assert Enum.map(events_of(key), & &1.action) == [:created, :retired]
+      assert %{stored(key) | secret_hash: nil} == retired
+    end
+
+    test "a regenerate behind a regenerate starts from the hint the first one left", %{
+      key: key,
+      secret: original
+    } do
+      regenerate = fn -> ApiKeys.regenerate(@actor, key.id) end
+
+      {first, second} = held(regenerate, regenerate)
+
+      assert {:ok, first_key, first_secret} = first
+      assert {:ok, second_key, second_secret} = second
+
+      assert [first_event, second_event] = events_of(key, :regenerated)
+
+      assert first_event.details["secret_hint"] ==
+               %{"from" => key.secret_hint, "to" => first_key.secret_hint}
+
+      assert second_event.details["secret_hint"] ==
+               %{"from" => first_key.secret_hint, "to" => second_key.secret_hint}
+
+      # Only the later secret verifies.
+      assert verify(original) == {:error, :unknown}
+      assert verify(first_secret) == {:error, :unknown}
+      assert {:ok, %Key{}} = verify(second_secret)
+    end
+  end
+
+  describe "twenty at once:" do
+    test "renames of one key, each to a name of its own, leave a chain of events", %{key: key} do
+      answers =
+        race(for n <- 1..20, do: fn -> ApiKeys.update(@actor, key.id, "name #{n}", "") end)
+
+      assert length(answers) == 20
+
+      for answer <- answers do
+        assert {:ok, %Key{}} = answer
+      end
+
+      # Every rename starts from the name the one before it left. An event whose "from" is
+      # not that name was written from a key read before another call changed it.
+      events = events_of(key, :updated)
+      assert length(events) == 20
+      assert stored(key).name == assert_chain(events, "name", "sensor")
+    end
+
+    test "updates of one key to the same name write one event", %{key: key} do
+      answers = race(List.duplicate(fn -> ApiKeys.update(@actor, key.id, "roof", "") end, 20))
+
+      assert length(answers) == 20
+
+      for answer <- answers do
+        assert {:ok, %Key{name: "roof"}} = answer
+      end
+
+      # The first makes the change, and the rest find nothing to change.
+      assert [event] = events_of(key, :updated)
+      assert event.details == %{"name" => %{"from" => "sensor", "to" => "roof"}}
+    end
+
+    test "regenerates of one key leave a chain of hints and one secret that verifies", %{
+      key: key,
+      secret: original
+    } do
+      answers = race(List.duplicate(fn -> ApiKeys.regenerate(@actor, key.id) end, 20))
+
+      secrets = for {:ok, %Key{}, secret} <- answers, do: secret
+      assert length(secrets) == 20
+      assert length(Enum.uniq(secrets)) == 20
+
+      events = events_of(key, :regenerated)
+      assert length(events) == 20
+      row = stored(key)
+      assert row.secret_hint == assert_chain(events, "secret_hint", key.secret_hint)
+
+      # Exactly one of the secrets verifies: the one whose hash is stored.
+      assert [verified] = Enum.filter(secrets, &match?({:ok, _key}, verify(&1)))
+      "ak_" <> random = verified
+      assert sha256_hex(random) == row.secret_hash
+      assert binary_part(random, 0, 4) == row.secret_hint
+      assert verify(original) == {:error, :unknown}
+    end
+
+    test "renames and a retire: nothing is renamed after the retire", %{key: key} do
+      renames =
+        for n <- 1..19, do: fn -> {:update, ApiKeys.update(@actor, key.id, "name #{n}", "")} end
+
+      retire = fn -> {:retire, ApiKeys.retire(@actor, key.id, "contract ended")} end
+
+      answers = race(Enum.shuffle([retire | renames]))
+
+      assert [{:ok, %Key{state: :retired}}] = for({:retire, answer} <- answers, do: answer)
+      updates = for {:update, answer} <- answers, do: answer
+      assert length(updates) == 19
+
+      for answer <- updates do
+        assert match?({:ok, %Key{}}, answer) or answer == {:error, :retired}
+      end
+
+      # No event follows the retired event.
+      events = events_of(key)
+      retired = List.last(events)
+      assert retired.action == :retired
+      assert Enum.count(events, &(&1.action == :retired)) == 1
+
+      # Each update that answered a key wrote one event, and they chain from the first name.
+      updated = events_of(key, :updated)
+      assert length(updated) == Enum.count(updates, &match?({:ok, _key}, &1))
+
+      row = stored(key)
+      assert row.name == assert_chain(updated, "name", "sensor")
+      assert row.state == :retired
+      assert row.updated_at == retired.inserted_at
+    end
+
+    test "regenerates and a retire: no secret is issued after the retire", %{
+      key: key,
+      secret: original
+    } do
+      regenerates =
+        for _n <- 1..19, do: fn -> {:regenerate, ApiKeys.regenerate(@actor, key.id)} end
+
+      retire = fn -> {:retire, ApiKeys.retire(@actor, key.id, "contract ended")} end
+
+      answers = race(Enum.shuffle([retire | regenerates]))
+
+      assert [{:ok, %Key{state: :retired}}] = for({:retire, answer} <- answers, do: answer)
+      regenerated = for {:regenerate, answer} <- answers, do: answer
+      assert length(regenerated) == 19
+
+      for answer <- regenerated do
+        assert match?({:ok, %Key{}, _secret}, answer) or answer == {:error, :retired}
+      end
+
+      # No event follows the retired event.
+      events = events_of(key)
+      retired = List.last(events)
+      assert retired.action == :retired
+      assert Enum.count(events, &(&1.action == :retired)) == 1
+
+      # Each regenerate that answered a secret wrote one event, and their hints chain from
+      # the key's first hint.
+      secrets = for {:ok, %Key{}, secret} <- regenerated, do: secret
+      regenerations = events_of(key, :regenerated)
+      assert length(regenerations) == length(secrets)
+
+      row = stored(key)
+      assert row.secret_hint == assert_chain(regenerations, "secret_hint", key.secret_hint)
+      assert row.state == :retired
+      assert row.updated_at == retired.inserted_at
+
+      # One secret belongs to the retired key: the last one issued, or the key's first secret
+      # if no regenerate got in before the retire. Every other secret is unknown.
+      all = [original | secrets]
+      assert [last] = Enum.filter(all, &match?({:error, {:retired, _key}}, verify(&1)))
+      "ak_" <> random = last
+      assert sha256_hex(random) == row.secret_hash
+      assert binary_part(random, 0, 4) == row.secret_hint
+      if secrets == [], do: assert(last == original)
+
+      for secret <- all, secret != last do
+        assert verify(secret) == {:error, :unknown}
+      end
+    end
+
+    test "renames, suspends and unsuspends: the names chain and the states alternate", %{
+      key: key
+    } do
+      renames = for n <- 1..10, do: fn -> ApiKeys.update(@actor, key.id, "name #{n}", "") end
+      suspends = List.duplicate(fn -> ApiKeys.suspend(@actor, key.id) end, 5)
+      unsuspends = List.duplicate(fn -> ApiKeys.unsuspend(@actor, key.id) end, 5)
+
+      # Nothing raises: a call that raised would end its task, and the test with it.
+      answers = race(Enum.shuffle(renames ++ suspends ++ unsuspends))
+
+      assert length(answers) == 20
+
+      for answer <- answers do
+        assert {:ok, %Key{}} = answer
+      end
+
+      # A suspended key can be renamed, so all ten renames are made, each from the name the
+      # one before it left.
+      updated = events_of(key, :updated)
+      assert length(updated) == 10
+      row = stored(key)
+      assert row.name == assert_chain(updated, "name", "sensor")
+
+      # The state changes alternate among themselves, as they do without the renames.
+      changes =
+        for %{action: action} <- events_of(key), action in [:suspended, :unsuspended], do: action
+
+      assert changes == [:suspended, :unsuspended] |> Stream.cycle() |> Enum.take(length(changes))
+
+      last_state = if List.last(changes) == :suspended, do: :suspended, else: :active
+      assert row.state == last_state
+    end
   end
 end
