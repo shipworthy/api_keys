@@ -101,6 +101,8 @@ defmodule ApiKeys.Schema.Key do
 
   # A bad description is left out of the changes. It may not be a string at all, and may be
   # megabytes long, so nothing should carry it further. Its error does not repeat it either.
+  # The cap goes into the error as its count, as in Ecto's own length errors, so the message
+  # does not repeat the number.
   defp put_description(changeset, description) do
     if Text.valid?(description, @description_max) do
       change(changeset, description: description)
@@ -108,7 +110,8 @@ defmodule ApiKeys.Schema.Key do
       add_error(
         changeset,
         :description,
-        "must be a string of valid UTF-8 with no NUL byte and at most 10,000 characters"
+        "must be a string of valid UTF-8 with no NUL byte and at most %{count} characters",
+        count: @description_max
       )
     end
   end

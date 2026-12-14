@@ -251,7 +251,7 @@ defmodule ApiKeys.SchemaTest do
 
       refute changeset.valid?
       assert changeset.changes == %{name: "sensor"}
-      assert [description: {message, _}] = changeset.errors
+      assert [description: {message, count: 10_000}] = changeset.errors
       refute message =~ "roof"
     end
 
