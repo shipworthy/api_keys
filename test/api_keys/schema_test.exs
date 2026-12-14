@@ -145,6 +145,10 @@ defmodule ApiKeys.SchemaTest do
       Keyword.get_values(Key.changeset(%Key{}, name, "").errors, :name)
     end
 
+    defp description_errors(description) do
+      Keyword.get_values(Key.changeset(%Key{}, "sensor", description).errors, :description)
+    end
+
     test "trims the name and keeps the description as given" do
       changeset = Key.changeset(%Key{}, "  sensor \n", "  on the roof  ")
 
@@ -199,6 +203,75 @@ defmodule ApiKeys.SchemaTest do
 
       assert changeset.valid?
       assert changeset.changes == %{}
+    end
+
+    test "accepts a description of 10,000 code points, whatever their size in bytes" do
+      for character <- ["a", "é", "😀"] do
+        description = String.duplicate(character, 10_000)
+        changeset = Key.changeset(%Key{}, "sensor", description)
+
+        assert changeset.valid?
+        assert changeset.changes.description == description
+      end
+    end
+
+    test "accepts an empty description, and one with newlines and tabs" do
+      assert Key.changeset(%Key{}, "sensor", "").valid?
+      assert Key.changeset(%Key{}, "sensor", "line one\n\tline two").valid?
+    end
+
+    test "refuses a description that is over the cap" do
+      # The fourth is "e" and a combining accent 5,000 times, and one more accent: 5,000
+      # graphemes and 10,001 code points.
+      for description <- [
+            String.duplicate("a", 10_001),
+            String.duplicate("a", 10_000) <> " ",
+            String.duplicate("😀", 10_001),
+            String.duplicate("é", 5_000) <> "́",
+            String.duplicate("a", 8_000_000)
+          ] do
+        assert [{_message, _}] = description_errors(description)
+      end
+    end
+
+    test "refuses a description that is not a string of valid UTF-8" do
+      for description <- [nil, 123, :none, ~c"on the roof", ["on the roof"], <<0xFF>>] do
+        assert [{_message, _}] = description_errors(description)
+      end
+    end
+
+    test "refuses a description with a NUL byte" do
+      for description <- ["on the\0roof", "\0", "on the roof\0"] do
+        assert [{_message, _}] = description_errors(description)
+      end
+    end
+
+    test "leaves a bad description out of the changes, and out of its error" do
+      changeset = Key.changeset(%Key{}, "sensor", "on the\0roof")
+
+      refute changeset.valid?
+      assert changeset.changes == %{name: "sensor"}
+      assert [description: {message, _}] = changeset.errors
+      refute message =~ "roof"
+    end
+
+    test "a bad name with a bad description has both errors" do
+      # A name that is refused once trimmed, and one that is not a string: the changeset
+      # takes a different path for each.
+      for name <- ["", nil] do
+        changeset = Key.changeset(%Key{}, name, nil)
+
+        assert [_error] = Keyword.get_values(changeset.errors, :name)
+        assert [_error] = Keyword.get_values(changeset.errors, :description)
+      end
+    end
+
+    test "a bad description on a stored key leaves the name's change in place" do
+      key = %Key{name: "sensor", description: "on the roof"}
+      changeset = Key.changeset(key, "mast", nil)
+
+      refute changeset.valid?
+      assert changeset.changes == %{name: "mast"}
     end
   end
 

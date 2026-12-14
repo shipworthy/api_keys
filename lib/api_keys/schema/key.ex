@@ -6,7 +6,7 @@ defmodule ApiKeys.Schema.Key do
 
   - `id` - a UUID, the key's only identifier
   - `name` - a label of at most 50 characters, not unique
-  - `description` - free text, `""` by default
+  - `description` - free text of at most 10,000 characters, `""` by default
   - `state` - `:active`, `:suspended` or `:retired` as stored. Expired is never stored: it is
     computed from `expires_at`. A key returned by `ApiKeys` carries the state that applies,
     which may be `:expired`
@@ -25,12 +25,18 @@ defmodule ApiKeys.Schema.Key do
 
   import Ecto.Changeset
 
+  alias ApiKeys.Text
+
   @primary_key {:id, :binary_id, autogenerate: true}
   @timestamps_opts [type: :integer, autogenerate: {System, :os_time, [:second]}]
 
   # The most code points a name may have. PostgreSQL enforces it through the column size.
   # SQLite ignores column sizes, so the changeset checks it too.
   @name_max 50
+
+  # The most code points a description may have. No database enforces it: the column is text
+  # on both, so the changeset is the only check.
+  @description_max 10_000
 
   @type state :: :active | :suspended | :retired | :expired
 
@@ -63,25 +69,47 @@ defmodule ApiKeys.Schema.Key do
   #
   # The name is trimmed first, and every check runs on the trimmed name. It is invalid when
   # it is not a string of valid UTF-8, is empty, holds a control character, or has more than
-  # 50 code points. The description is stored as given.
+  # 50 code points.
+  #
+  # The description is checked and stored as given, not trimmed. It is invalid when it is
+  # not a string of valid UTF-8, holds a NUL byte, or has more than 10,000 code points. Both
+  # fields are checked, so a changeset can carry an error on each.
   #
   # Built with change/2, not cast/4: the values come from code, not from request parameters,
   # and cast replaces a value it considers empty, such as a description of spaces, with the
   # field's default.
-  @spec changeset(t(), term(), String.t()) :: Ecto.Changeset.t()
-  def changeset(%__MODULE__{} = key, name, description) when is_binary(description) do
-    if is_binary(name) and String.valid?(name) do
-      key
-      |> change(name: String.trim(name), description: description)
-      |> validate_required([:name])
-      |> validate_change(:name, &validate_no_control_characters/2)
-      # Code points, to match PostgreSQL's column size. Ecto counts graphemes by default,
-      # and a name with combining characters could then pass here and raise in the database.
-      |> validate_length(:name, max: @name_max, count: :codepoints)
+  @spec changeset(t(), term(), term()) :: Ecto.Changeset.t()
+  def changeset(%__MODULE__{} = key, name, description) do
+    changeset =
+      if is_binary(name) and String.valid?(name) do
+        key
+        |> change(name: String.trim(name))
+        |> validate_required([:name])
+        |> validate_change(:name, &validate_no_control_characters/2)
+        # Code points, to match PostgreSQL's column size. Ecto counts graphemes by default,
+        # and a name with combining characters could then pass here and raise in the
+        # database.
+        |> validate_length(:name, max: @name_max, count: :codepoints)
+      else
+        key
+        |> change()
+        |> add_error(:name, "must be a string of valid UTF-8")
+      end
+
+    put_description(changeset, description)
+  end
+
+  # A bad description is left out of the changes. It may not be a string at all, and may be
+  # megabytes long, so nothing should carry it further. Its error does not repeat it either.
+  defp put_description(changeset, description) do
+    if Text.valid?(description, @description_max) do
+      change(changeset, description: description)
     else
-      key
-      |> change(description: description)
-      |> add_error(:name, "must be a string of valid UTF-8")
+      add_error(
+        changeset,
+        :description,
+        "must be a string of valid UTF-8 with no NUL byte and at most 10,000 characters"
+      )
     end
   end
 
