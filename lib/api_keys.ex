@@ -29,7 +29,19 @@ defmodule ApiKeys do
   passed, and `secret_hash` is `nil`.
 
   Every time is an integer count of Unix epoch seconds.
+
+  ## State changes
+
+  A key is `:active` when it is created. `suspend/2` stops it working and `unsuspend/2` makes
+  it work again. `retire/3` ends it for good: nothing changes a retired key. A key whose
+  `expires_at` has passed is `:expired`, and can only be retired.
+
+  Each change writes an event in the same transaction as the change, and the key's
+  `updated_at` and the event carry the same time. Suspending a suspended key, or
+  unsuspending an active one, succeeds and writes nothing.
   """
+
+  import Ecto.Query, only: [from: 2, where: 3]
 
   alias ApiKeys.Prefix
   alias ApiKeys.Repo
@@ -38,6 +50,10 @@ defmodule ApiKeys do
 
   # The largest value the 64-bit time columns hold.
   @max_time 9_223_372_036_854_775_807
+
+  # The most code points a reason given to retire/3 may have. It is copied into the event,
+  # and an event should stay small.
+  @reason_max 5_000
 
   @doc """
   Creates a key and returns it with its secret.
@@ -81,17 +97,21 @@ defmodule ApiKeys do
          {:ok, expires_at} <- expires_at(expires_after_seconds, now) do
       random = random_part()
 
+      # The timestamps are set here, from the same clock read as the expiry and the event.
+      # Ecto fills a timestamp only when it has been left empty.
       changeset =
         Ecto.Changeset.change(changeset,
           secret_hint: binary_part(random, 0, 4),
           secret_hash: hash(random),
-          expires_at: expires_at
+          expires_at: expires_at,
+          inserted_at: now,
+          updated_at: now
         )
 
       {:ok, key} =
         Repo.transaction(fn ->
           key = Repo.insert!(changeset)
-          insert_event!(key, :created, actor, created_details(key))
+          insert_event!(key, :created, actor, created_details(key), now)
           key
         end)
 
@@ -156,6 +176,213 @@ defmodule ApiKeys do
       returned(key, now())
     else
       _ -> nil
+    end
+  end
+
+  @doc """
+  Suspends an active key, so that its secret stops verifying until the key is unsuspended.
+
+  `actor` names who is making the change, and is recorded in the key's `suspended` event.
+
+  Answers `{:ok, key}` with the key as it now is. A key that is already suspended answers
+  `{:ok, key}` too: nothing is written, and its `updated_at` stays as it was.
+
+  Answers `{:error, :not_found}` when no key has that id, which includes an id that is not a
+  UUID, `{:error, :retired}` for a retired key and `{:error, :expired}` for an expired one.
+
+  The key returned is the key as this call found it. If another call unsuspends the key in
+  the same instant, the answer can be `{:ok, key}` with a key that is `:active`. Read the
+  state from the key, not from which function was called.
+
+  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
+  byte, or is empty or only whitespace. The actor is checked before the id.
+
+  ## Examples
+
+      {:ok, key} = ApiKeys.suspend("admin@example.com", key.id)
+      :suspended = key.state
+  """
+  @spec suspend(String.t(), term()) ::
+          {:ok, Key.t()} | {:error, :not_found | :retired | :expired}
+  def suspend(actor, id) do
+    check_actor!(actor)
+
+    with {:ok, id} <- cast_id(id) do
+      change_state(id, actor, :suspended, %{})
+    end
+  end
+
+  @doc """
+  Unsuspends a suspended key, so that its secret verifies again.
+
+  `actor` names who is making the change, and is recorded in the key's `unsuspended` event.
+
+  Answers `{:ok, key}` with the key as it now is. A key that is already active answers
+  `{:ok, key}` too: nothing is written, and its `updated_at` stays as it was.
+
+  Answers `{:error, :not_found}` when no key has that id, which includes an id that is not a
+  UUID, `{:error, :retired}` for a retired key and `{:error, :expired}` for an expired one. A
+  suspended key whose expiry has passed is expired.
+
+  The key returned is the key as this call found it. If another call suspends the key in the
+  same instant, the answer can be `{:ok, key}` with a key that is `:suspended`. Read the
+  state from the key, not from which function was called.
+
+  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
+  byte, or is empty or only whitespace. The actor is checked before the id.
+
+  ## Examples
+
+      {:ok, key} = ApiKeys.unsuspend("admin@example.com", key.id)
+      :active = key.state
+  """
+  @spec unsuspend(String.t(), term()) ::
+          {:ok, Key.t()} | {:error, :not_found | :retired | :expired}
+  def unsuspend(actor, id) do
+    check_actor!(actor)
+
+    with {:ok, id} <- cast_id(id) do
+      change_state(id, actor, :unsuspended, %{})
+    end
+  end
+
+  @doc """
+  Retires a key for good. Its secret stops verifying, and nothing changes the key afterwards.
+
+  An active, suspended or expired key can be retired. `actor` names who is making the change.
+  `reason` is optional free text of at most 5,000 characters, counted in Unicode code points.
+  It is stored as given, not trimmed, in the key's `retired` event, and cannot be added
+  later.
+
+  Answers `{:ok, key}` with the retired key, whose `updated_at` is the time it was retired.
+
+  Answers, at the first of these that applies:
+
+  - `{:error, :not_found}` when no key has that id, which includes an id that is not a UUID
+  - `{:error, :retired}` for a key that is already retired, so a second reason is never
+    dropped silently
+  - `{:error, :invalid_reason}` for a reason that is longer than 5,000 characters, is not a
+    string of valid UTF-8, or contains a NUL byte
+
+  Nothing is written on any error.
+
+  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
+  byte, or is empty or only whitespace. The actor is checked before the id and the reason.
+
+  ## Examples
+
+      {:ok, key} = ApiKeys.retire("admin@example.com", key.id)
+
+      {:ok, key} = ApiKeys.retire("admin@example.com", key.id, "contract ended")
+  """
+  @spec retire(String.t(), term(), String.t()) ::
+          {:ok, Key.t()} | {:error, :not_found | :retired | :invalid_reason}
+  def retire(actor, id, reason \\ "") do
+    check_actor!(actor)
+
+    with {:ok, id} <- cast_id(id) do
+      if valid_reason?(reason) do
+        change_state(id, actor, :retired, %{"reason" => reason})
+      else
+        refuse_reason(id)
+      end
+    end
+  end
+
+  # Ids arrive from URLs, so one that is not a UUID is ordinary input: it is answered like an
+  # id that matches no key, and never reaches a query.
+  defp cast_id(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> {:ok, id}
+      :error -> {:error, :not_found}
+    end
+  end
+
+  # A state change: a conditional update that names the states the key may start from, and
+  # its event, in one transaction. The event is inserted only when the update changed a row,
+  # so two simultaneous suspends write one event, not two. The clock is read once, for the
+  # expiry condition, the key's updated time and the event's time.
+  defp change_state(id, actor, action, details) do
+    now = now()
+    {starting_states, new_state} = transition(action)
+    query = changeable(id, starting_states, action, now)
+    # update_all does not touch updated_at by itself, so it is set here.
+    changes = [state: new_state, updated_at: now]
+
+    {:ok, answer} =
+      Repo.transaction(fn ->
+        case Repo.update_all(query, set: changes) do
+          {1, [key]} ->
+            insert_event!(key, action, actor, details, now)
+            {:ok, returned(key, now)}
+
+          {0, []} ->
+            unchanged(Repo.get(Key, id), action, now)
+        end
+      end)
+
+    answer
+  end
+
+  # The stored states each change may start from, and the state it sets.
+  defp transition(:suspended), do: {[:active], :suspended}
+  defp transition(:unsuspended), do: {[:suspended], :active}
+  defp transition(:retired), do: {[:active, :suspended], :retired}
+
+  # The key with that id, if it is in one of the states the change may start from. The
+  # select makes the update return the row it changed, through RETURNING, on both databases,
+  # so the key is not read again after the change.
+  defp changeable(id, starting_states, action, now) do
+    query = from k in Key, where: k.id == ^id and k.state in ^starting_states, select: k
+
+    # An expired key can still be retired, and nothing else. A key works through its
+    # expires_at second, as in Key.applied_state/2.
+    if action == :retired do
+      query
+    else
+      where(query, [k], is_nil(k.expires_at) or k.expires_at >= ^now)
+    end
+  end
+
+  # The answer when the update changed no row, from the key read just afterwards.
+  defp unchanged(nil, _action, _now), do: {:error, :not_found}
+
+  defp unchanged(key, action, now) do
+    case Key.applied_state(key, now) do
+      :retired ->
+        {:error, :retired}
+
+      :expired when action != :retired ->
+        {:error, :expired}
+
+      # The key is already in the state asked for, and is answered as read. On PostgreSQL
+      # another call can change the key between the update and the read, and the returned
+      # key then shows that change. The update is not run again.
+      _state ->
+        {:ok, returned(key, now)}
+    end
+  end
+
+  # A reason is typed by an admin and has a rule a person can break, the cap, so a bad one is
+  # answered and never raised, unlike a bad actor. It is counted as given, not trimmed, and
+  # an empty one is fine.
+  #
+  # The byte size is checked first. A code point is at most 4 bytes in UTF-8, so a reason
+  # over 4 times the cap in bytes is over the cap in code points, or is not valid UTF-8, and
+  # is refused either way without being counted. Counting builds a list with an element per
+  # code point, which for a reason of several megabytes would be large, only to refuse it.
+  defp valid_reason?(reason) do
+    is_binary(reason) and byte_size(reason) <= 4 * @reason_max and String.valid?(reason) and
+      not String.contains?(reason, <<0>>) and length(String.codepoints(reason)) <= @reason_max
+  end
+
+  # A bad reason changes nothing, and is reported last: a key that does not exist, or is
+  # already retired, is answered as such whatever the reason.
+  defp refuse_reason(id) do
+    case Repo.get(Key, id) do
+      nil -> {:error, :not_found}
+      %Key{state: :retired} -> {:error, :retired}
+      %Key{} -> {:error, :invalid_reason}
     end
   end
 
@@ -232,8 +459,16 @@ defmodule ApiKeys do
     }
   end
 
-  defp insert_event!(key, action, actor, details) do
-    Repo.insert!(%Event{key_id: key.id, action: action, actor: actor, details: details})
+  # The event carries the time of the change it records, the same one the key was given, not
+  # a clock read of its own.
+  defp insert_event!(key, action, actor, details, now) do
+    Repo.insert!(%Event{
+      key_id: key.id,
+      action: action,
+      actor: actor,
+      details: details,
+      inserted_at: now
+    })
   end
 
   # Prepares a key for return: it carries the state that applies, which may be :expired, and

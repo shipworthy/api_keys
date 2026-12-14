@@ -1,0 +1,102 @@
+defmodule ApiKeys.TransactionTest do
+  # Shows that a change and its event are one transaction: with the events table gone, the
+  # event cannot be written, and the change to the key must be undone with it.
+  #
+  # Not async: on PostgreSQL the DROP TABLE locks the events table until the test's
+  # transaction is rolled back, and tests running at the same time would queue behind it.
+  use ExUnit.Case, async: false
+
+  import Ecto.Query
+
+  alias ApiKeys.Repo
+  alias ApiKeys.Schema.Key
+  alias Ecto.Adapters.SQL.Sandbox
+
+  @actor "admin@example.com"
+
+  setup do
+    :ok = Sandbox.checkout(Repo)
+  end
+
+  defp create! do
+    {:ok, key, _secret} = ApiKeys.create(@actor, "sensor")
+    key
+  end
+
+  defp set!(key, fields) do
+    {1, _} = Repo.update_all(from(k in Key, where: k.id == ^key.id), set: fields)
+    :ok
+  end
+
+  defp stored(key), do: Repo.get!(Key, key.id)
+
+  # An older time, so a change made in the same second as the key was created would show.
+  defp an_hour_ago, do: System.os_time(:second) - 3_600
+
+  # Makes every event insert fail for the rest of the test. DDL is transactional on both
+  # databases, so the table is back when the sandbox rolls the test's transaction back.
+  defp drop_events_table!, do: Repo.query!("DROP TABLE api_key_events")
+
+  # The two databases raise their own error for a missing table. Read from configuration,
+  # not from ApiKeys.Repo.__adapter__/0, which the compiler knows the one answer of.
+  defp missing_table_error do
+    if Application.get_env(:api_keys, :adapter) == Ecto.Adapters.SQLite3,
+      do: Exqlite.Error,
+      else: Postgrex.Error
+  end
+
+  # The call raises because its event has nowhere to go, and the key is left as it was.
+  defp assert_undone(key, change) do
+    set!(key, updated_at: an_hour_ago())
+    row = stored(key)
+    drop_events_table!()
+
+    assert_raise missing_table_error(), ~r/api_key_events/, change
+
+    assert stored(key) == row
+  end
+
+  test "a suspend whose event cannot be written leaves the key as it was" do
+    key = create!()
+
+    assert_undone(key, fn -> ApiKeys.suspend(@actor, key.id) end)
+    assert stored(key).state == :active
+  end
+
+  test "an unsuspend whose event cannot be written leaves the key as it was" do
+    key = create!()
+    set!(key, state: :suspended)
+
+    assert_undone(key, fn -> ApiKeys.unsuspend(@actor, key.id) end)
+    assert stored(key).state == :suspended
+  end
+
+  test "a retire whose event cannot be written leaves the key as it was" do
+    key = create!()
+
+    assert_undone(key, fn -> ApiKeys.retire(@actor, key.id, "contract ended") end)
+    assert stored(key).state == :active
+  end
+
+  test "a create whose event cannot be written leaves no key" do
+    create!()
+    keys = Repo.aggregate(Key, :count)
+    drop_events_table!()
+
+    assert_raise missing_table_error(), ~r/api_key_events/, fn ->
+      ApiKeys.create(@actor, "sensor")
+    end
+
+    assert Repo.aggregate(Key, :count) == keys
+  end
+
+  test "a change that writes no event does not need the events table" do
+    # The other side of the tests above: they fail at the event insert, not earlier. A
+    # suspend of a suspended key inserts no event, so it still answers.
+    key = create!()
+    {:ok, suspended} = ApiKeys.suspend(@actor, key.id)
+    drop_events_table!()
+
+    assert ApiKeys.suspend(@actor, key.id) == {:ok, suspended}
+  end
+end

@@ -120,6 +120,16 @@ defmodule ApiKeys.CreateTest do
              }
     end
 
+    test "carries the same time as the key's inserted_at and updated_at" do
+      # One clock read serves all three, so they are equal, not merely close.
+      {:ok, key, _secret} = ApiKeys.create(@actor, "sensor")
+      stored = Repo.get!(Key, key.id)
+
+      assert [event] = events_of(key)
+      assert event.inserted_at == stored.inserted_at
+      assert stored.updated_at == stored.inserted_at
+    end
+
     test "records the time a key with a lifetime ends" do
       {:ok, key, _secret} = ApiKeys.create(@actor, "trial", "", 3_600)
 
@@ -144,9 +154,16 @@ defmodule ApiKeys.CreateTest do
   end
 
   describe "the expiry" do
+    test "is exactly the lifetime after the key was inserted" do
+      # create reads the clock once, for inserted_at and for the start of the lifetime.
+      for lifetime <- [1, 60, 3_600, 2 ** 40] do
+        {:ok, key, _secret} = ApiKeys.create(@actor, "trial", "", lifetime)
+
+        assert key.expires_at - key.inserted_at == lifetime
+      end
+    end
+
     test "is the time of the call plus the lifetime" do
-      # Compared with clock reads around the call, not with inserted_at: create and Ecto
-      # read the clock separately, so those two can differ by a second.
       before = System.os_time(:second)
       {:ok, key, _secret} = ApiKeys.create(@actor, "trial", "", 3_600)
       later = System.os_time(:second)

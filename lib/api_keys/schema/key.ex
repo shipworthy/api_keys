@@ -15,7 +15,8 @@ defmodule ApiKeys.Schema.Key do
     is `nil` on every key returned by `ApiKeys`
   - `last_used_at` - when the key was last verified, or `nil`
   - `expires_at` - when the key stops working, or `nil` for a key that never expires
-  - `inserted_at` / `updated_at` - set by Ecto
+  - `inserted_at` / `updated_at` - when the key was created, and when it was last changed.
+    Using a key does not move `updated_at`
 
   Every time is an integer count of Unix epoch seconds.
   """
