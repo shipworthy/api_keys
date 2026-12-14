@@ -78,6 +78,36 @@ defmodule ApiKeys.TransactionTest do
     assert stored(key).state == :active
   end
 
+  test "a regenerate whose event cannot be written leaves the key and its secret as they were" do
+    {:ok, key, secret} = ApiKeys.create(@actor, "sensor")
+    # A last use, so that clearing it would show.
+    set!(key, last_used_at: an_hour_ago())
+    was = stored(key)
+
+    # assert_undone compares the whole row: the hash, the hint and the last use included.
+    assert_undone(key, fn -> ApiKeys.regenerate(@actor, key.id) end)
+    assert stored(key).secret_hash == was.secret_hash
+    assert stored(key).last_used_at == was.last_used_at
+    assert {:ok, _key} = ApiKeys.verify(secret)
+  end
+
+  test "an update whose event cannot be written leaves the key as it was" do
+    key = create!()
+
+    assert_undone(key, fn -> ApiKeys.update(@actor, key.id, "roof sensor", "on the roof") end)
+    assert stored(key).name == "sensor"
+  end
+
+  test "an update with nothing to change does not need the events table" do
+    # The other side of the test above: it fails at the event insert, not earlier. An update
+    # that finds nothing to change inserts no event, so it still answers.
+    key = create!()
+    {:ok, updated} = ApiKeys.update(@actor, key.id, "roof sensor", "on the roof")
+    drop_events_table!()
+
+    assert ApiKeys.update(@actor, key.id, "roof sensor", "on the roof") == {:ok, updated}
+  end
+
   test "a create whose event cannot be written leaves no key" do
     create!()
     keys = Repo.aggregate(Key, :count)

@@ -17,7 +17,10 @@ defmodule ApiKeys.Repo do
     # :immediate takes the write lock when a transaction starts. SQLite's own default,
     # :deferred, starts a transaction as a reader and fails at once if it has to become a
     # writer while another writer is active, and the busy timeout does not cover that case.
-    # The package reads a key and then writes it inside one transaction, which is that case.
+    # Each of the package's transactions begins with a write, which waits for the lock in
+    # either mode, so none of them is that case today. The default is kept so that the
+    # package does not depend on that: a transaction takes the write lock when it starts,
+    # whatever its first statement is.
     defp adapter_defaults, do: [default_transaction_mode: :immediate, busy_timeout: 5_000]
   else
     defp adapter_defaults, do: []
