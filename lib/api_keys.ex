@@ -47,6 +47,7 @@ defmodule ApiKeys do
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
+  alias ApiKeys.Text
 
   # The largest value the 64-bit time columns hold.
   @max_time 9_223_372_036_854_775_807
@@ -64,18 +65,26 @@ defmodule ApiKeys do
 
   `name` is a label of at most 50 characters, counted in Unicode code points, and need not be
   unique. Leading and trailing whitespace is removed before it is checked and stored.
-  `description` is stored as given. `expires_after_seconds` is the key's lifetime, or `nil`
+  `description` is free text of at most 10,000 characters, counted in Unicode code points. It
+  is stored as given, not trimmed. `expires_after_seconds` is the key's lifetime, or `nil`
   for a key that never expires.
 
-  Answers `{:error, :invalid_name}` for a name that is not a string of valid UTF-8, or that,
-  once trimmed, is empty, is longer than 50 characters or contains a control character, such
-  as a newline. Answers `{:error, :invalid_expiry}` for a lifetime that is neither `nil` nor
-  a positive integer, or that is too long for the end time to be stored. The name is checked
-  first. Nothing is written on either error.
+  The name is checked first, then the description, then the expiry. Answers, at the first of
+  these that applies:
 
-  Raises an `ArgumentError` for an actor or description that is not a string of valid UTF-8
-  or that contains a NUL byte, and for an actor that is empty or only whitespace. These are
-  mistakes in the calling code, and nothing is written.
+  - `{:error, :invalid_name}` for a name that is not a string of valid UTF-8, or that, once
+    trimmed, is empty, is longer than 50 characters or contains a control character, such as
+    a newline
+  - `{:error, :invalid_description}` for a description that is longer than 10,000
+    characters, is not a string of valid UTF-8, or contains a NUL byte
+  - `{:error, :invalid_expiry}` for a lifetime that is neither `nil` nor a positive integer,
+    or that is too long for the end time to be stored
+
+  Nothing is written on any error.
+
+  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
+  byte, or is empty or only whitespace. That is a mistake in the calling code. The actor is
+  checked before the name, the description and the expiry, and nothing is written.
 
   ## Examples
 
@@ -85,15 +94,15 @@ defmodule ApiKeys do
         ApiKeys.create("admin@example.com", "trial", "30-day trial", 30 * 24 * 60 * 60)
   """
   @spec create(String.t(), String.t(), String.t(), pos_integer() | nil) ::
-          {:ok, Key.t(), String.t()} | {:error, :invalid_name | :invalid_expiry}
+          {:ok, Key.t(), String.t()}
+          | {:error, :invalid_name | :invalid_description | :invalid_expiry}
   def create(actor, name, description \\ "", expires_after_seconds \\ nil) do
     prefix = Prefix.fetch!()
     check_actor!(actor)
-    check_text!(description, "description")
     now = now()
     changeset = Key.changeset(%Key{}, name, description)
 
-    with :ok <- check_name(changeset),
+    with :ok <- check_fields(changeset),
          {:ok, expires_at} <- expires_at(expires_after_seconds, now) do
       random = random_part()
 
@@ -281,7 +290,10 @@ defmodule ApiKeys do
     check_actor!(actor)
 
     with {:ok, id} <- cast_id(id) do
-      if valid_reason?(reason) do
+      # A reason is typed by an admin and has a rule a person can break, the cap, so a bad
+      # one is answered and never raised, unlike a bad actor. It is counted as given, not
+      # trimmed, and an empty one is fine.
+      if Text.valid?(reason, @reason_max) do
         change_state(id, actor, :retired, %{"reason" => reason})
       else
         refuse_reason(id)
@@ -363,19 +375,6 @@ defmodule ApiKeys do
     end
   end
 
-  # A reason is typed by an admin and has a rule a person can break, the cap, so a bad one is
-  # answered and never raised, unlike a bad actor. It is counted as given, not trimmed, and
-  # an empty one is fine.
-  #
-  # The byte size is checked first. A code point is at most 4 bytes in UTF-8, so a reason
-  # over 4 times the cap in bytes is over the cap in code points, or is not valid UTF-8, and
-  # is refused either way without being counted. Counting builds a list with an element per
-  # code point, which for a reason of several megabytes would be large, only to refuse it.
-  defp valid_reason?(reason) do
-    is_binary(reason) and byte_size(reason) <= 4 * @reason_max and String.valid?(reason) and
-      not String.contains?(reason, <<0>>) and length(String.codepoints(reason)) <= @reason_max
-  end
-
   # A bad reason changes nothing, and is reported last: a key that does not exist, or is
   # already retired, is answered as such whatever the reason.
   defp refuse_reason(id) do
@@ -398,9 +397,11 @@ defmodule ApiKeys do
     :ok
   end
 
-  # Free text the host supplies. Left to the databases, PostgreSQL raised on invalid UTF-8
-  # or a NUL byte and SQLite stored most of them, so the check is made here, for both. The
-  # value is kept out of the message: it may be long, or not printable.
+  # The actor is the only text whose bad values raise. It comes from the host's code, while
+  # the name, the description and the reason are typed by an admin and are answered. Left to
+  # the databases, PostgreSQL raised on invalid UTF-8 or a NUL byte and SQLite stored most
+  # of them, so the check is made here, for both. The value is kept out of the message: it
+  # may be long, or not printable.
   defp check_text!(value, label) do
     cond do
       not is_binary(value) or not String.valid?(value) ->
@@ -414,9 +415,17 @@ defmodule ApiKeys do
     end
   end
 
-  # The changeset validates the name only, so any error in it is a name error.
-  defp check_name(%Ecto.Changeset{valid?: true}), do: :ok
-  defp check_name(%Ecto.Changeset{}), do: {:error, :invalid_name}
+  # The changeset validates the name and the description, and nothing else. The name is
+  # answered first when both are bad, as it comes first in the arguments.
+  defp check_fields(%Ecto.Changeset{valid?: true}), do: :ok
+
+  defp check_fields(%Ecto.Changeset{errors: errors}) do
+    if Keyword.has_key?(errors, :name) do
+      {:error, :invalid_name}
+    else
+      {:error, :invalid_description}
+    end
+  end
 
   # The time a key ends: now plus its lifetime. Elixir integers do not overflow, so the sum
   # is compared with the largest value the column holds.

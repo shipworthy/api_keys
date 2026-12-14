@@ -13,6 +13,9 @@ defmodule ApiKeys.CreateTest do
   # The largest value the 64-bit time columns hold.
   @max_time 9_223_372_036_854_775_807
 
+  # The most code points a description may have.
+  @description_max 10_000
+
   setup do
     :ok = Sandbox.checkout(Repo)
   end
@@ -26,6 +29,24 @@ defmodule ApiKeys.CreateTest do
   # The number of rows in each table, as {keys, events}. Tests compare it before and after a
   # call, so they do not depend on the tables being empty to begin with.
   defp row_counts, do: {Repo.aggregate(Key, :count), Repo.aggregate(Event, :count)}
+
+  # Asserts that create stores the description whole, on the key and in its created event.
+  defp assert_description_stored(description) do
+    assert {:ok, key, _secret} = ApiKeys.create(@actor, "sensor", description)
+
+    assert key.description == description
+    assert Repo.get!(Key, key.id).description == description
+    assert [event] = events_of(key)
+    assert event.details["description"] == description
+  end
+
+  # Asserts that create answers :invalid_description, and that nothing was written.
+  defp assert_description_refused(description) do
+    before = row_counts()
+
+    assert ApiKeys.create(@actor, "sensor", description) == {:error, :invalid_description}
+    assert row_counts() == before
+  end
 
   describe "the secret" do
     test "is the prefix followed by 64 lower-case hex characters" do
@@ -382,36 +403,111 @@ defmodule ApiKeys.CreateTest do
       assert row_counts() == before
     end
 
-    test "a description that is not a string of valid UTF-8 raises, and nothing is written" do
+    test "a bad actor raises even when the name is invalid too" do
+      assert_raise ArgumentError, fn -> ApiKeys.create("", "") end
+    end
+
+    test "a bad actor raises even when the description is invalid too, and nothing is written" do
       before = row_counts()
 
-      for description <- [nil, 123, :none, ~c"on the roof", <<0xFF, 0xFE>>] do
-        assert_raise ArgumentError, ~r/description must be a string of valid UTF-8/, fn ->
-          ApiKeys.create(@actor, "sensor", description)
+      for description <- [nil, "on the\0roof", String.duplicate("a", @description_max + 1)] do
+        assert_raise ArgumentError, ~r/actor must not be empty/, fn ->
+          ApiKeys.create("", "sensor", description)
         end
       end
 
       assert row_counts() == before
     end
 
-    test "a description with a NUL byte raises, and nothing is written" do
+    test "the message does not repeat the value" do
+      error = assert_raise ArgumentError, fn -> ApiKeys.create(<<0xFF>>, "sensor") end
+
+      assert Exception.message(error) == "the actor must be a string of valid UTF-8"
+    end
+
+    # A description is typed by an admin and has a rule a person can break, the cap, so a bad
+    # one is answered and never raised, unlike a bad actor.
+
+    test "a description may be 10,000 characters, and is stored whole" do
+      assert_description_stored(String.duplicate("a", @description_max))
+    end
+
+    test "a description may not be 10,001 characters" do
+      assert_description_refused(String.duplicate("a", @description_max + 1))
+    end
+
+    test "a description is not trimmed before it is measured" do
+      # 10,000 letters and a space: within the cap once trimmed, over it as given.
+      assert_description_refused(String.duplicate("a", @description_max) <> " ")
+    end
+
+    test "a description is capped in code points, not bytes" do
+      # U+00E9, e with an acute accent as one code point of two bytes.
+      description = String.duplicate("é", @description_max)
+
+      assert byte_size(description) == 2 * @description_max
+      assert_description_stored(description)
+    end
+
+    test "a description may be 10,000 characters of 4 bytes each, and not 10,001" do
+      # The largest a valid description can be in bytes. create refuses a description on its
+      # byte size before counting it, and this one sits exactly on that limit.
+      description = String.duplicate("😀", @description_max)
+
+      assert byte_size(description) == 4 * @description_max
+      assert_description_stored(description)
+
+      assert_description_refused(description <> "😀")
+    end
+
+    test "a description of several megabytes is refused" do
+      assert_description_refused(String.duplicate("a", 8_000_000))
+      assert_description_refused(String.duplicate(<<0xFF>>, 8_000_000))
+    end
+
+    test "a description is capped in code points, not graphemes" do
+      # "e" followed by U+0301, a combining acute accent: two code points, one grapheme.
+      at_the_cap = String.duplicate("é", div(@description_max, 2))
+      over_the_cap = at_the_cap <> "́"
+
+      assert length(String.codepoints(at_the_cap)) == @description_max
+      assert length(String.codepoints(over_the_cap)) == @description_max + 1
+      assert String.length(over_the_cap) == div(@description_max, 2)
+
+      # Counted in graphemes, the second would pass.
+      assert_description_refused(over_the_cap)
+      assert_description_stored(at_the_cap)
+    end
+
+    test "a description that is not a string of valid UTF-8 is answered, and does not raise" do
+      for description <- [nil, 123, :none, ~c"on the roof", ["on the roof"], <<0xFF, 0xFE>>] do
+        assert_description_refused(description)
+      end
+    end
+
+    test "a description with a NUL byte is answered, and does not raise" do
+      for description <- ["on the\0roof", "\0", "on the roof\0"] do
+        assert_description_refused(description)
+      end
+    end
+
+    test "a description is checked after the name and before the expiry" do
+      too_long = String.duplicate("a", @description_max + 1)
       before = row_counts()
 
-      assert_raise ArgumentError, ~r/description must not contain a NUL byte/, fn ->
-        ApiKeys.create(@actor, "sensor", "on the\0roof")
+      # A name that is refused once trimmed, and one that is not a string: the changeset
+      # takes a different path for each.
+      for name <- ["", nil], description <- [too_long, nil, "on the\0roof"] do
+        assert ApiKeys.create(@actor, name, description, 60) == {:error, :invalid_name}
+        assert ApiKeys.create(@actor, name, description, -1) == {:error, :invalid_name}
+      end
+
+      for description <- [too_long, nil, "on the\0roof"] do
+        assert ApiKeys.create(@actor, "sensor", description, -1) ==
+                 {:error, :invalid_description}
       end
 
       assert row_counts() == before
-    end
-
-    test "a bad actor raises even when the name is invalid too" do
-      assert_raise ArgumentError, fn -> ApiKeys.create("", "") end
-    end
-
-    test "the message does not repeat the value" do
-      error = assert_raise ArgumentError, fn -> ApiKeys.create(@actor, "sensor", <<0xFF>>) end
-
-      assert Exception.message(error) == "the description must be a string of valid UTF-8"
     end
   end
 end
