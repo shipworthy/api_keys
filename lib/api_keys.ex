@@ -387,28 +387,22 @@ defmodule ApiKeys do
 
   # An actor names who made a change, so an empty one defeats the audit trail. It is stored
   # as given, not trimmed.
-  defp check_actor!(actor) do
-    check_text!(actor, "actor")
-
-    if String.trim(actor) == "" do
-      raise ArgumentError, "the actor must not be empty or only whitespace"
-    end
-
-    :ok
-  end
-
+  #
   # The actor is the only text whose bad values raise. It comes from the host's code, while
   # the name, the description and the reason are typed by an admin and are answered. Left to
   # the databases, PostgreSQL raised on invalid UTF-8 or a NUL byte and SQLite stored most
-  # of them, so the check is made here, for both. The value is kept out of the message: it
+  # of them, so the check is made here, for both. The value is kept out of the messages: it
   # may be long, or not printable.
-  defp check_text!(value, label) do
+  defp check_actor!(actor) do
     cond do
-      not is_binary(value) or not String.valid?(value) ->
-        raise ArgumentError, "the #{label} must be a string of valid UTF-8"
+      not is_binary(actor) or not String.valid?(actor) ->
+        raise ArgumentError, "the actor must be a string of valid UTF-8"
 
-      String.contains?(value, <<0>>) ->
-        raise ArgumentError, "the #{label} must not contain a NUL byte"
+      String.contains?(actor, <<0>>) ->
+        raise ArgumentError, "the actor must not contain a NUL byte"
+
+      String.trim(actor) == "" ->
+        raise ArgumentError, "the actor must not be empty or only whitespace"
 
       true ->
         :ok
