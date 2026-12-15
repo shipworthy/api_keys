@@ -4,8 +4,8 @@ If your service needs to issue, store, maintain and verify API keys, this packag
 
 Here are the functions implemented by the `ApiKeys` module:
 
-- `create()` an API key, that you can then give out to your API client. ApiKeys will store the API key's hash in its PostgreSQL or SQLite db.
-- `verify()` an API key presented by a client when the client calls your API. This will check the API key against the hashes stored in ApiKeys db records.
+- `create()` an API key to give to your API client. Only its hash is stored, in PostgreSQL or SQLite.
+- `verify()` an API key that a client presents when it calls your API.
 - `list()` or `get()` API key records in your tooling, for your own system admin or your customer to manage.
 - `retire()`, `regenerate()`, `suspend()` and `unsuspend()` an API key, or `update()` its name or description.
 - `list_events()` to see the audit trail associated with an API key record.
@@ -26,7 +26,7 @@ Requires Elixir 1.20 or later.
 
 ## Configuration
 
-ApiKeys is an OTP application. It starts its own repo and runs its own migrations at boot, so you do not add `ApiKeys.Repo` to your supervision tree or run its migrations. You need to provide repo configuration in your app's configs, and here is an example of configuring a PostgreSQL database:
+ApiKeys starts its own repo and runs its own migrations at boot; you only configure the repo. PostgreSQL is the default:
 
 ```elixir
 # your app's config/config.exs, or config/dev.exs or config/runtime.exs, etc.
@@ -39,9 +39,9 @@ config :api_keys, ApiKeys.Repo,
 
 On PostgreSQL the database must already exist.
 
-We recommend using a database separate from your application's data stores, but reusing your application's own DB works as well (the package maintains its own migration table, in `api_keys_schema_migrations`, and it comes with its own connection pool).
+We recommend a database separate from your application's data stores. Reusing your application's own database also works, as long as it has no tables named `api_keys` or `api_key_events`: the package keeps its own migration table, `api_keys_schema_migrations`, and its own connection pool.
 
-Secrets returned by `ApiKeys.create/4` (and `ApiKeys.regenerate/2`) start with human-readable prefix `ak_` (customizable by setting `config :api_keys, prefix: "myapp_"` – if you want a customization, set it before issuing keys, or expect pre-issued keys to become invalid).
+Secrets returned by `ApiKeys.create/4` and `ApiKeys.regenerate/2` start with the prefix `ak_`. To change it, set `config :api_keys, prefix: "myapp_"` before issuing keys: keys issued under an old prefix stop verifying.
 
 ## Usage
 
@@ -64,13 +64,9 @@ ApiKeys.list()
 ApiKeys.list_events(key.id)
 ```
 
-The first argument in the calls to `ApiKeys.create/2`, `ApiKeys.suspend/2`, `ApiKeys.unsuspend/2`, `ApiKeys.regenerate/2` and `ApiKeys.retire/3` above is the actor: a string naming who made the change, such as an admin's or logged in user's email. It is recorded in the key's audit trail.
+The first argument of every call that creates or changes a key is the actor: a string naming who made the change, such as an admin's or logged-in user's email. It is recorded in the key's audit trail.
 
-Full documentation: <https://hexdocs.pm/api_keys>.
-
-## PostgreSQL
-
-PostgreSQL is the default. The repo configuration shown above is all you need.
+Full documentation: <https://hexdocs.pm/api_keys/ApiKeys.html>.
 
 ## SQLite
 
@@ -93,9 +89,9 @@ config :api_keys, ApiKeys.Repo,
   database: "/path/to/api_keys.db"
 ```
 
-On SQLite the package defaults to `default_transaction_mode: :immediate` and `busy_timeout: 5_000`. To change either, set it in the same repo configuration. It also sets `journal_mode: :wal` (expected, and the adapter's own default).
+On SQLite the package defaults to `default_transaction_mode: :immediate` and `busy_timeout: 5_000`. To change either, set it in the same repo configuration. It also sets `journal_mode: :wal`, the adapter's own default.
 
-Run a single instance of your application against the database file. SQLite has no lock around migrations, so several instances starting at once can collide, and all but one fail to start.
+Note that starting several instances of your application at once against the same SQLite file can make their migrations collide, so some fail to start. Restarting them fixes it.
 
 ## License
 
