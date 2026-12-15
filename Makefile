@@ -31,7 +31,6 @@ all: build build-docs db-setup format-check lint test
 
 build:
 	mix compile --force --warnings-as-errors
-	mix docs --proglang elixir
 
 build-docs:
 	mix docs --proglang elixir
