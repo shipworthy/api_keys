@@ -27,7 +27,7 @@ export API_KEYS_ADAPTER
 MIX_BUILD_ROOT := _build/$(API_KEYS_ADAPTER)
 export MIX_BUILD_ROOT
 
-all: build db-setup format-check lint test
+all: build build-docs db-setup format-check lint test
 
 build:
 	mix compile --force --warnings-as-errors
