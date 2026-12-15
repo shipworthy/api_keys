@@ -16,6 +16,11 @@ defmodule ApiKeys.VerifyFailureTest do
 
   @actor "admin@example.com"
 
+  # How the log is captured: one line for each message, and no colour codes. Left to the
+  # logger's own settings, a warning is coloured when the tests run in a terminal and not
+  # when their output is piped, and the format decides how many lines a message takes.
+  @plain_log [colors: [enabled: false], format: "[$level] $message\n"]
+
   setup do
     :ok = Sandbox.checkout(Repo)
   end
@@ -61,7 +66,9 @@ defmodule ApiKeys.VerifyFailureTest do
   # secret, what verify/1 answered and what was logged meanwhile.
   defp verify_unrecorded do
     {:ok, key, secret} = ApiKeys.create(@actor, "sensor")
-    {answer, log} = read_only(fn -> with_log(fn -> ApiKeys.verify(secret) end) end)
+
+    {answer, log} =
+      read_only(fn -> with_log(@plain_log, fn -> ApiKeys.verify(secret) end) end)
 
     %{key: key, secret: secret, answer: answer, log: log}
   end
@@ -111,16 +118,18 @@ defmodule ApiKeys.VerifyFailureTest do
   end
 
   test "one failed write is one line of log" do
-    %{log: log} = verify_unrecorded()
+    %{key: key, log: log} = verify_unrecorded()
 
-    assert [_line] = String.split(log, "\n", trim: true)
+    assert log ==
+             "[warning] ApiKeys.verify/1: the last use of key #{key.id} was not recorded " <>
+               "(#{inspect(write_error())})\n"
   end
 
   # What shows the warning above comes from the failure: without one, nothing is logged.
   test "a write that succeeds logs nothing" do
     {:ok, key, secret} = ApiKeys.create(@actor, "sensor")
 
-    {answer, log} = with_log(fn -> ApiKeys.verify(secret) end)
+    {answer, log} = with_log(@plain_log, fn -> ApiKeys.verify(secret) end)
 
     assert answer == {:ok, key}
     assert log == ""

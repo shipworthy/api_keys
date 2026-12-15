@@ -8,7 +8,7 @@ defmodule ApiKeys.MixProject do
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       test_coverage: [
-        summary: [threshold: 90],
+        summary: [threshold: 100],
         ignore_modules: [ApiKeys.Repo]
       ],
       deps: deps()
