@@ -6,7 +6,6 @@ defmodule ApiKeys.CreateTest do
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   @actor "admin@example.com"
 
@@ -17,7 +16,7 @@ defmodule ApiKeys.CreateTest do
   @description_max 10_000
 
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
   end
 
   defp sha256_hex(text), do: Base.encode16(:crypto.hash(:sha256, text), case: :lower)

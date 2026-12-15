@@ -12,7 +12,6 @@ defmodule ApiKeys.VerifyFailureTest do
 
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   @actor "admin@example.com"
 
@@ -22,7 +21,7 @@ defmodule ApiKeys.VerifyFailureTest do
   @plain_log [colors: [enabled: false], format: "[$level] $message\n"]
 
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
   end
 
   # Read from configuration, not from ApiKeys.Repo.__adapter__/0, which the compiler knows

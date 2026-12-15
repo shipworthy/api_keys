@@ -6,10 +6,9 @@ defmodule ApiKeys.SchemaTest do
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
   end
 
   # A distinct 64-character hex string per call, shaped like a SHA-256 hash.

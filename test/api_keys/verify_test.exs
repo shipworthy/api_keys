@@ -6,13 +6,12 @@ defmodule ApiKeys.VerifyTest do
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   @actor "admin@example.com"
 
   # A test tagged :no_database checks out no connection, so any query it makes raises.
   setup tags do
-    if tags[:no_database], do: :ok, else: Sandbox.checkout(Repo)
+    if tags[:no_database], do: :ok, else: ApiKeys.TestSandbox.checkout()
   end
 
   defp create!(lifetime \\ nil) do

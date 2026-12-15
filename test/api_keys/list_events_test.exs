@@ -6,7 +6,6 @@ defmodule ApiKeys.ListEventsTest do
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   # Who changes a key. Keys are created by someone else, so an event's actor shows who it is
   # from.
@@ -17,7 +16,7 @@ defmodule ApiKeys.ListEventsTest do
   @max_int64 9_223_372_036_854_775_807
 
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
   end
 
   defp create!(name \\ "sensor") do

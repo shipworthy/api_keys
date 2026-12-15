@@ -4,12 +4,11 @@ defmodule ApiKeys.PrefixTest do
 
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   @actor "admin@example.com"
 
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
     original = Application.fetch_env(:api_keys, :prefix)
 
     on_exit(fn ->
