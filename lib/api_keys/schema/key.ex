@@ -13,7 +13,9 @@ defmodule ApiKeys.Schema.Key do
   - `secret_hint` - the first 4 characters of the secret's random part
   - `secret_hash` - SHA-256 of the secret's random part, as 64 lower-case hex characters. It
     is `nil` on every key returned by `ApiKeys`
-  - `last_used_at` - when the key was last verified, or `nil`
+  - `last_used_at` - when the key's secret was last verified, or `nil`. It is recorded at
+    most once a minute, so it can be up to 60 seconds behind the true last use, and it is
+    set back to `nil` when the secret is regenerated
   - `expires_at` - when the key stops working, or `nil` for a key that never expires
   - `inserted_at` / `updated_at` - when the key was created, and when it was last changed.
     Using a key does not move `updated_at`
@@ -24,7 +26,7 @@ defmodule ApiKeys.Schema.Key do
   use Ecto.Schema
 
   import Ecto.Changeset
-  import Ecto.Query, only: [dynamic: 2]
+  import Ecto.Query, only: [dynamic: 2, from: 2]
 
   alias ApiKeys.Text
 
@@ -38,6 +40,10 @@ defmodule ApiKeys.Schema.Key do
   # The most code points a description may have. No database enforces it: the column is text
   # on both, so the changeset is the only check.
   @description_max 10_000
+
+  # A key's last use is recorded at most once in this many seconds. A constant, not a
+  # setting: no host needs another value, and a setting could be put to 0.
+  @last_use_interval 60
 
   @type state :: :active | :suspended | :retired | :expired
 
@@ -165,5 +171,43 @@ defmodule ApiKeys.Schema.Key do
   # A key works through its expires_at second.
   defp applies(state, now) when state in [:active, :suspended] do
     dynamic([k], k.state == ^state and (is_nil(k.expires_at) or k.expires_at >= ^now))
+  end
+
+  @doc false
+  # Whether a use of the key at the time `now` is due to be recorded: no use has been
+  # recorded yet, or the one recorded is more than a minute old. A time exactly a minute old
+  # is not due, and nor is one ahead of `now`, as after the clock was set back.
+  #
+  # ApiKeys.verify/1 asks this of the row it has read, so that a busy key costs one write a
+  # minute and not one for every request.
+  @spec last_use_due?(t(), integer()) :: boolean()
+  def last_use_due?(%__MODULE__{last_used_at: nil}, _now), do: true
+
+  def last_use_due?(%__MODULE__{last_used_at: last_used_at}, now),
+    do: last_used_at < now - @last_use_interval
+
+  @doc false
+  # The rule of last_use_due?/2 a second time, as an update for Repo.update_all/2: it sets
+  # last_used_at to `now` on the key with this id and this secret hash, if a use is due.
+  #
+  # The rule is repeated in the query because the row verify/1 read may be stale by the time
+  # it writes. Of several calls that all read an old time, the database lets one write. The
+  # two functions sit together because they must agree, and the time is an argument so that
+  # a test can put a row exactly a minute back.
+  #
+  # The hash is the one verify/1 found the key by. If the key has been regenerated since, it
+  # no longer matches, and a late use of the old secret is not shown as a use of the new one.
+  #
+  # There is no condition on the state or the expiry, on purpose. verify/1 answered from the
+  # row it read. If the key was suspended or retired, or passed its expiry, between that
+  # read and this write, the sender was still let in, and the use is recorded.
+  #
+  # It goes through update_all, so updated_at does not move.
+  @spec last_use_update(Ecto.UUID.t(), String.t(), integer()) :: Ecto.Query.t()
+  def last_use_update(id, secret_hash, now) do
+    from k in __MODULE__,
+      where: k.id == ^id and k.secret_hash == ^secret_hash,
+      where: is_nil(k.last_used_at) or k.last_used_at < ^(now - @last_use_interval),
+      update: [set: [last_used_at: ^now]]
   end
 end

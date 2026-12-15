@@ -241,8 +241,7 @@ defmodule ApiKeys.ListTest do
 
   describe "what does not move a key" do
     test "using it" do
-      # verify/1 writes nothing today. When it records the last use, that must not set
-      # updated_at, and this test is here for then.
+      # verify/1 records the key's last use, and that write must not set updated_at.
       then = an_hour_ago()
       {:ok, used, secret} = ApiKeys.create(@creator, "sensor")
       set!(used, updated_at: then - 60)
@@ -251,6 +250,8 @@ defmodule ApiKeys.ListTest do
 
       assert List.last(before) == used.id
       assert {:ok, _key} = ApiKeys.verify(secret)
+      # The use was recorded, so the order below is that of a key that was written to.
+      assert is_integer(ApiKeys.get(used.id).last_used_at)
       assert ids(ApiKeys.list()) == before
     end
 

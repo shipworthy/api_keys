@@ -231,6 +231,111 @@ defmodule ApiKeys.SchemaTest do
     end
   end
 
+  # When a use of a key is recorded: the rule ApiKeys.verify/1 asks of the row it has read,
+  # and the same rule in the update it then runs. The time is an argument here, so a row can
+  # be put exactly a minute back, which a test through verify/1 could only do by racing the
+  # clock.
+  describe "recording a key's last use" do
+    # Runs the update for the key at @now, with the key's own hash unless another is given.
+    # Answers how many rows it changed.
+    defp record_use(key, hash \\ nil) do
+      update = Key.last_use_update(key.id, hash || key.secret_hash, @now)
+      {count, nil} = Repo.update_all(update, [])
+      count
+    end
+
+    defp stored(key), do: Repo.get!(Key, key.id)
+
+    test "a use is due when none is recorded, or the one recorded is more than a minute old" do
+      for {last_used_at, due?} <- [
+            {nil, true},
+            {@now - 3_600, true},
+            {@now - 61, true},
+            {@now - 60, false},
+            {@now - 59, false},
+            {@now, false},
+            # As after the clock was set back.
+            {@now + 5, false}
+          ] do
+        key = insert_key!(last_used_at: last_used_at)
+
+        assert Key.last_use_due?(key, @now) == due?
+        # The update agrees with the function, row by row.
+        assert record_use(key) == if(due?, do: 1, else: 0)
+        assert stored(key).last_used_at == if(due?, do: @now, else: last_used_at)
+      end
+    end
+
+    test "the update changes last_used_at and nothing else" do
+      key =
+        insert_key!(
+          description: "on the roof",
+          last_used_at: @now - 3_600,
+          expires_at: @now + 3_600,
+          inserted_at: @now - 7_200,
+          updated_at: @now - 7_200
+        )
+
+      was = stored(key)
+
+      assert record_use(key) == 1
+      assert stored(key) == %{was | last_used_at: @now}
+    end
+
+    test "the update needs the hash the key has" do
+      key = insert_key!()
+      other = insert_key!()
+
+      assert record_use(key, random_hash()) == 0
+      assert record_use(key, other.secret_hash) == 0
+      assert stored(key).last_used_at == nil
+      assert stored(other).last_used_at == nil
+    end
+
+    test "the update needs the id as well as the hash" do
+      key = insert_key!()
+      update = Key.last_use_update(Ecto.UUID.generate(), key.secret_hash, @now)
+
+      assert Repo.update_all(update, []) == {0, nil}
+      assert stored(key).last_used_at == nil
+    end
+
+    test "the update changes no other key" do
+      key = insert_key!()
+      other = insert_key!()
+
+      assert record_use(key) == 1
+      assert stored(other).last_used_at == nil
+    end
+
+    # Of several calls that read the same old time, one writes. Shown here without a race:
+    # the second update finds the time the first one wrote.
+    test "run twice at one time, the second update changes nothing" do
+      key = insert_key!(last_used_at: @now - 3_600)
+
+      assert record_use(key) == 1
+      assert record_use(key) == 0
+    end
+
+    # On purpose. verify/1 answers from the row it read. A key that is suspended or retired,
+    # or passes its expiry, between that read and the write was still used, and the use is
+    # recorded. A condition on the state here would lose it.
+    test "the update does not look at the state or the expiry" do
+      for fields <- [
+            [state: :suspended],
+            [state: :retired],
+            [state: :active, expires_at: @now - 1],
+            [state: :suspended, expires_at: @now - 1]
+          ] do
+        key = insert_key!(fields)
+
+        assert Key.applied_state(key, @now) != :active
+        assert record_use(key) == 1
+        assert stored(key).last_used_at == @now
+      end
+    end
+  end
+
   describe "the name and description changeset" do
     defp name_errors(name) do
       Keyword.get_values(Key.changeset(%Key{}, name, "").errors, :name)
