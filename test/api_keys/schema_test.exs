@@ -1,6 +1,8 @@
 defmodule ApiKeys.SchemaTest do
   use ExUnit.Case, async: true
 
+  import Ecto.Query, only: [from: 2]
+
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
@@ -137,6 +139,95 @@ defmodule ApiKeys.SchemaTest do
 
     test "retired wins over expired" do
       assert Key.applied_state(%Key{state: :retired, expires_at: @now - 1}, @now) == :retired
+    end
+  end
+
+  # The same rule as a query condition, which ApiKeys.list/1 filters with. The time is an
+  # argument here, so a key can be put exactly on its expiry second, which a test through
+  # list/1 could only do by waiting for the clock.
+  describe "the state that applies to a key, as a query condition" do
+    # A key in every stored state, with its expiry in every place around @now.
+    defp keys_around_now do
+      for state <- [:active, :suspended, :retired],
+          expires_at <- [nil, @now - 1, @now, @now + 1] do
+        insert_key!(state: state, expires_at: expires_at)
+      end
+    end
+
+    # The ids of the keys among `keys` that the condition for `states` finds at @now.
+    defp found(keys, states) do
+      ids = Enum.map(keys, & &1.id)
+      query = from k in Key, where: k.id in ^ids, where: ^Key.applied_state_in(states, @now)
+
+      query |> Repo.all() |> Enum.map(& &1.id) |> Enum.sort()
+    end
+
+    # The ids of the keys among `keys` to which applied_state/2 gives one of `states`.
+    defp applying(keys, states) do
+      keys
+      |> Enum.filter(&(Key.applied_state(&1, @now) in states))
+      |> Enum.map(& &1.id)
+      |> Enum.sort()
+    end
+
+    test "finds the keys that applied_state/2 gives the state" do
+      keys = keys_around_now()
+
+      for {state, count} <- [active: 3, suspended: 3, retired: 4, expired: 2] do
+        assert found(keys, [state]) == applying(keys, [state])
+        # So that the two do not agree by both finding nothing.
+        assert length(found(keys, [state])) == count
+      end
+    end
+
+    test "a key works through its expiry second and is expired after it" do
+      for state <- [:active, :suspended] do
+        ahead = insert_key!(state: state, expires_at: @now + 1)
+        on_it = insert_key!(state: state, expires_at: @now)
+        past = insert_key!(state: state, expires_at: @now - 1)
+        keys = [ahead, on_it, past]
+
+        assert found(keys, [state]) == Enum.sort([ahead.id, on_it.id])
+        assert found(keys, [:expired]) == [past.id]
+      end
+    end
+
+    test "retired wins over expired" do
+      key = insert_key!(state: :retired, expires_at: @now - 1)
+
+      assert found([key], [:retired]) == [key.id]
+      assert found([key], [:expired]) == []
+    end
+
+    test "a key that never expires is found under its stored state only" do
+      for state <- [:active, :suspended, :retired] do
+        key = insert_key!(state: state, expires_at: nil)
+
+        assert found([key], [state]) == [key.id]
+        assert found([key], [:active, :suspended, :retired, :expired] -- [state]) == []
+      end
+    end
+
+    test "several states find the keys of any of them" do
+      keys = keys_around_now()
+
+      for states <- [[:active, :suspended], [:active, :expired], [:retired, :expired, :active]] do
+        assert found(keys, states) == applying(keys, states)
+      end
+
+      every_state = [:active, :suspended, :retired, :expired]
+      assert found(keys, every_state) == Enum.sort(Enum.map(keys, & &1.id))
+    end
+
+    test "every key is found under exactly one state" do
+      keys = keys_around_now()
+
+      for key <- keys do
+        states =
+          Enum.filter([:active, :suspended, :retired, :expired], &(found([key], [&1]) != []))
+
+        assert states == [Key.applied_state(key, @now)]
+      end
     end
   end
 

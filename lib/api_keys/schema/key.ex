@@ -24,6 +24,7 @@ defmodule ApiKeys.Schema.Key do
   use Ecto.Schema
 
   import Ecto.Changeset
+  import Ecto.Query, only: [dynamic: 2]
 
   alias ApiKeys.Text
 
@@ -136,4 +137,33 @@ defmodule ApiKeys.Schema.Key do
       do: :expired
 
   def applied_state(%__MODULE__{state: state}, _now), do: state
+
+  @doc false
+  # The rule of applied_state/2 a second time, as the condition of a query: the state that
+  # applies to the key at the time `now` is one of `states`. It is for a query whose first
+  # binding is the key, and `states` must not be empty.
+  #
+  # ApiKeys.list/1 filters with it, so that the filter runs in the database, before the
+  # limit. The two functions sit together because they must agree: a key that list/1 finds
+  # under a state has to carry that state when it is returned. The time is an argument, as
+  # in applied_state/2, so that a test can put a key exactly on its expiry second.
+  @spec applied_state_in([state(), ...], integer()) :: Ecto.Query.dynamic_expr()
+  def applied_state_in([first | rest], now) do
+    Enum.reduce(rest, applies(first, now), fn state, condition ->
+      dynamic([k], ^condition or ^applies(state, now))
+    end)
+  end
+
+  # Each state is interpolated, so that Ecto casts it through the enum, as for any value
+  # compared with the state column.
+  defp applies(:retired, _now), do: dynamic([k], k.state == ^:retired)
+
+  defp applies(:expired, now) do
+    dynamic([k], k.state != ^:retired and not is_nil(k.expires_at) and k.expires_at < ^now)
+  end
+
+  # A key works through its expires_at second.
+  defp applies(state, now) when state in [:active, :suspended] do
+    dynamic([k], k.state == ^state and (is_nil(k.expires_at) or k.expires_at >= ^now))
+  end
 end
