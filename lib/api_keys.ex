@@ -53,9 +53,22 @@ defmodule ApiKeys do
   the first, then sees what it left, so an event's old value is the value that was replaced.
   Two updates at the same moment are not merged: the later one wins. An update that changes
   nothing succeeds and writes nothing.
+
+  ## Listing
+
+  `list/1` returns keys, most recently updated first, and can be narrowed to some states and
+  to keys updated since a time. `list_events/2` returns the events of one key, newest first:
+  its audit trail, with the old and the new value of whatever each change replaced.
+
+  Neither paginates. Each returns at most `limit` rows, 100 unless another limit is passed,
+  and gives no sign that rows were left out. A caller that needs to know asks for one more
+  row than it will show: if the extra row comes back, there are more.
+
+  An option that either function does not know, or a bad value for one, raises an
+  `ArgumentError`.
   """
 
-  import Ecto.Query, only: [from: 2, where: 3]
+  import Ecto.Query, only: [from: 2, where: 2, where: 3]
 
   alias ApiKeys.Prefix
   alias ApiKeys.Repo
@@ -63,12 +76,24 @@ defmodule ApiKeys do
   alias ApiKeys.Schema.Key
   alias ApiKeys.Text
 
-  # The largest value the 64-bit time columns hold.
-  @max_time 9_223_372_036_854_775_807
+  # The smallest and the largest value a signed 64-bit integer holds. The time columns are
+  # that wide, and so is a number the databases take as a parameter.
+  @min_int64 -9_223_372_036_854_775_808
+  @max_int64 9_223_372_036_854_775_807
 
   # The most code points a reason given to retire/3 may have. It is copied into the event,
   # and an event should stay small.
   @reason_max 5_000
+
+  # The options list/1 and list_events/2 take, each with the value used when it is left out.
+  # For states and updated_since that is nil, which means no filter. nil is not a value a
+  # caller may pass for either.
+  @list_options [states: nil, updated_since: nil, limit: 100]
+  @list_events_options [limit: 100]
+
+  @typedoc "An option of `list/1`."
+  @type list_option ::
+          {:states, [Key.state()]} | {:updated_since, integer()} | {:limit, pos_integer()}
 
   @doc """
   Creates a key and returns it with its secret.
@@ -406,6 +431,197 @@ defmodule ApiKeys do
     end
   end
 
+  @doc """
+  Returns keys, most recently updated first.
+
+  Each key is as `get/1` returns it: its `state` is the state that applies, and it carries
+  no hash. Keys updated in the same second are ordered by id, descending.
+
+  ## Options
+
+  - `:states` - a list of the states to include, from `:active`, `:suspended`, `:retired`
+    and `:expired`. Left out, keys in every state are returned. An empty list returns no
+    keys. The filter is on the state that applies, so `states: [:active]` leaves out a key
+    whose expiry has passed, and `states: [:expired]` returns it
+  - `:updated_since` - a time in epoch seconds. Only keys whose `updated_at` is at or after
+    it are returned. Left out, there is no time bound
+  - `:limit` - the most keys to return. Defaults to 100
+
+  The states and the time are applied before the limit, so the limit cuts what they leave.
+
+  Changing a key moves it to the top: `update/4`, `suspend/2`, `unsuspend/2`, `regenerate/2`
+  and `retire/3` all set its `updated_at`. Using a key does not. A retired key's
+  `updated_at` is the time it was retired, so
+  `list(states: [:retired], updated_since: time)` returns the keys retired since then.
+  Expiring writes nothing, so `:updated_since` cannot find keys by when they expired: read
+  `expires_at` on the keys of `list(states: [:expired])`.
+
+  There is no pagination. Keys beyond the limit are left out with no sign that they exist,
+  so a result of exactly `:limit` keys may have been cut. To find out, ask for one more key
+  than will be shown.
+
+  Raises an `ArgumentError` for options that are not a keyword list, an option this function
+  does not take, an option given twice, or a bad value: `:states` that is not a list of the
+  four states, a `:limit` that is not a positive integer, or an `:updated_since` that is not
+  an integer. `nil` is a bad value for each, and so is a number that does not fit in 64
+  bits. These are mistakes in the calling code.
+
+  ## Examples
+
+      keys = ApiKeys.list()
+
+      working = ApiKeys.list(states: [:active, :suspended], limit: 500)
+
+      a_day_ago = System.os_time(:second) - 24 * 60 * 60
+      retired_today = ApiKeys.list(states: [:retired], updated_since: a_day_ago)
+  """
+  @spec list([list_option()]) :: [Key.t()]
+  def list(opts \\ []) do
+    %{states: states, updated_since: since, limit: limit} =
+      options!(opts, @list_options, "ApiKeys.list/1")
+
+    if states == [] do
+      # No state is asked for, so no key can match, and there is nothing to ask the
+      # database.
+      []
+    else
+      # One clock read, for the state filter in the query and for the state each key is
+      # returned with. With two, a key the query matched as active could be returned as
+      # :expired a second later, and list(states: [:active]) would answer a key that is not
+      # active.
+      now = now()
+
+      from(k in Key, order_by: [desc: k.updated_at, desc: k.id], limit: ^limit)
+      |> in_states(states, now)
+      |> updated_since(since)
+      |> Repo.all()
+      |> Enum.map(&returned(&1, now))
+    end
+  end
+
+  @doc """
+  Returns the events of one key, newest first.
+
+  An event records one change to the key: who made it, when, and what it was. The shape of
+  an event's `details` is given in `ApiKeys.Schema.Event`. A key's first event is `:created`,
+  so its events, read from the last to the first, replay its history. Old names stay
+  readable here after a rename.
+
+  An id that matches no key answers an empty list, and so does an id that is not a UUID.
+
+  ## Options
+
+  - `:limit` - the most events to return. Defaults to 100
+
+  There is no pagination. Events beyond the limit are left out with no sign that they exist,
+  so a result of exactly `:limit` events may have been cut, and a cut history can look
+  complete. To find out, ask for one more event than will be shown.
+
+  Raises an `ArgumentError` for options that are not a keyword list, an option other than
+  `:limit`, `:limit` given twice, or a `:limit` that is not a positive integer. `nil` is a
+  bad value, and so is a number that does not fit in 64 bits. The options are checked
+  before the id, so a bad option raises whatever the id is.
+
+  ## Examples
+
+      events = ApiKeys.list_events(key.id)
+
+      [latest] = ApiKeys.list_events(key.id, limit: 1)
+  """
+  @spec list_events(term(), [{:limit, pos_integer()}]) :: [Event.t()]
+  def list_events(key_id, opts \\ []) do
+    %{limit: limit} = options!(opts, @list_events_options, "ApiKeys.list_events/2")
+
+    # The key is not looked up. An id with no key has no events, and the one query says so.
+    case Ecto.UUID.cast(key_id) do
+      {:ok, id} ->
+        Repo.all(from e in Event, where: e.key_id == ^id, order_by: [desc: e.id], limit: ^limit)
+
+      :error ->
+        []
+    end
+  end
+
+  # The state filter of list/1. With no states given there is none. A state named twice
+  # counts once, which also keeps the condition to four terms at most.
+  defp in_states(query, nil, _now), do: query
+
+  defp in_states(query, states, now) do
+    where(query, ^Key.applied_state_in(Enum.uniq(states), now))
+  end
+
+  defp updated_since(query, nil), do: query
+  defp updated_since(query, since), do: where(query, [k], k.updated_at >= ^since)
+
+  # Checks the options given to list/1 or list_events/2, and answers them as a map with the
+  # defaults filled in. `defaults` holds the options the function takes.
+  #
+  # Everything wrong raises an ArgumentError: a bad option is a mistake in the host's code,
+  # and ignoring it would hide it. `state:` typed for `states:` would quietly return keys in
+  # every state, and of an option given twice one value would quietly be dropped. That is
+  # also why this is checked here and not by a guard on the function, which would raise a
+  # FunctionClauseError for a map. Nothing is read from the database before it.
+  #
+  # The messages name the option and never repeat a value, which may be long.
+  defp options!(opts, defaults, function) do
+    if not Keyword.keyword?(opts) do
+      bad_option!(function, "the options must be a keyword list")
+    end
+
+    given =
+      Enum.reduce(opts, %{}, fn {option, value}, given ->
+        cond do
+          not Keyword.has_key?(defaults, option) ->
+            bad_option!(function, "unknown option #{inspect(option)}. #{known(defaults)}")
+
+          Map.has_key?(given, option) ->
+            bad_option!(function, "#{inspect(option)} is given more than once")
+
+          not valid_option?(option, value) ->
+            bad_option!(function, "#{inspect(option)} must be #{expected(option)}")
+
+          true ->
+            Map.put(given, option, value)
+        end
+      end)
+
+    Map.merge(Map.new(defaults), given)
+  end
+
+  @spec bad_option!(String.t(), String.t()) :: no_return()
+  defp bad_option!(function, problem), do: raise(ArgumentError, "#{function}: #{problem}")
+
+  defp known(defaults) do
+    case Enum.map(Keyword.keys(defaults), &inspect/1) do
+      [only] -> "The only option is #{only}."
+      names -> "The options are #{Enum.join(Enum.drop(names, -1), ", ")} and #{List.last(names)}."
+    end
+  end
+
+  # A number must fit in 64 bits. The databases take it as a parameter of that width, and
+  # with the check made here both behave the same, as with a lifetime in create/4 whose end
+  # time would not fit.
+  defp valid_option?(:states, states), do: states?(states)
+
+  defp valid_option?(:updated_since, time) do
+    is_integer(time) and time >= @min_int64 and time <= @max_int64
+  end
+
+  defp valid_option?(:limit, limit), do: is_integer(limit) and limit > 0 and limit <= @max_int64
+
+  # Walks the list itself, so that a value that is not a list, or is an improper one, is
+  # answered and nothing is raised for it here.
+  defp states?([state | rest]) when state in [:active, :suspended, :retired, :expired] do
+    states?(rest)
+  end
+
+  defp states?([]), do: true
+  defp states?(_other), do: false
+
+  defp expected(:states), do: "a list of :active, :suspended, :retired and :expired"
+  defp expected(:updated_since), do: "an integer of epoch seconds that fits in 64 bits"
+  defp expected(:limit), do: "a positive integer that fits in 64 bits"
+
   # Ids arrive from URLs, so one that is not a UUID is ordinary input: it is answered like an
   # id that matches no key, and never reaches a query.
   defp cast_id(id) do
@@ -629,7 +845,7 @@ defmodule ApiKeys do
   defp expires_at(nil, _now), do: {:ok, nil}
 
   defp expires_at(seconds, now)
-       when is_integer(seconds) and seconds > 0 and now + seconds <= @max_time,
+       when is_integer(seconds) and seconds > 0 and now + seconds <= @max_int64,
        do: {:ok, now + seconds}
 
   defp expires_at(_other, _now), do: {:error, :invalid_expiry}
