@@ -18,6 +18,7 @@ defmodule ApiKeys.ConcurrencyTest do
   use ExUnit.Case, async: false
 
   import Ecto.Query
+  import ExUnit.CaptureLog
 
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
@@ -83,6 +84,8 @@ defmodule ApiKeys.ConcurrencyTest do
   defp verify(secret), do: unboxed(fn -> ApiKeys.verify(secret) end)
 
   defp sha256_hex(text), do: Base.encode16(:crypto.hash(:sha256, text), case: :lower)
+
+  defp clock, do: System.os_time(:second)
 
   # Read from configuration, not from ApiKeys.Repo.__adapter__/0, which the compiler knows
   # the one answer of.
@@ -497,6 +500,120 @@ defmodule ApiKeys.ConcurrencyTest do
 
       last_state = if List.last(changes) == :suspended, do: :suspended, else: :active
       assert row.state == last_state
+    end
+
+    test "verifies of one key all answer it, and its use is recorded once", %{
+      key: key,
+      secret: secret
+    } do
+      from = clock()
+
+      {answers, log} =
+        with_log(fn -> race(List.duplicate(fn -> ApiKeys.verify(secret) end, 20)) end)
+
+      times = from..clock()
+      assert length(answers) == 20
+
+      # Each call answers the key as it read it: with no last use, or with the one another
+      # call had just recorded.
+      for answer <- answers do
+        assert {:ok, %Key{} = verified} = answer
+        assert verified.last_used_at == nil or verified.last_used_at in times
+        assert %{verified | last_used_at: nil} == key
+      end
+
+      # Only last_used_at changed, and no event was written. How many of the twenty wrote
+      # cannot be seen from here. That one update changes the row and the next does not is
+      # shown in schema_test.exs.
+      row = stored(key)
+      assert row.last_used_at in times
+      assert %{row | last_used_at: nil, secret_hash: nil} == key
+      assert Enum.map(events_of(key), & &1.action) == [:created]
+
+      # No write failed. A failed write is logged, and nothing else here logs.
+      assert log == ""
+    end
+  end
+
+  # verify/1 reads a key and then records its use, and takes no lock in between. A change to
+  # the key can therefore land between the two. The first call is the change, held open
+  # before it commits, and the second is a verify of the key's secret.
+  #
+  # On PostgreSQL the verify reads the key as it was before the change, answers from that,
+  # and its update then waits for the change's row lock. held/2 lets the change commit only
+  # once that wait has been seen, so the two overlap on every run, and the update goes on
+  # against the row the change left.
+  #
+  # On SQLite held/2 shows no overlap, and the verify may as well run after the change has
+  # committed. Each test says what holds in either order.
+  describe "a change held open, and a verify behind it:" do
+    # The update matches on the secret's hash, the one verify/1 found the key by. Without
+    # that condition the late use of the old secret would set the time the regenerate had
+    # just cleared, and the new secret would look as if a sender had picked it up.
+    test "a use of the old secret behind a regenerate is not recorded on the new one", %{
+      key: key,
+      secret: old
+    } do
+      {first, second} =
+        held(
+          fn -> ApiKeys.regenerate(@actor, key.id) end,
+          fn -> ApiKeys.verify(old) end
+        )
+
+      assert {:ok, regenerated, new} = first
+
+      # The sender of the old secret was let in, if the verify read the key before the
+      # regenerate committed. On PostgreSQL it always did.
+      if postgres?() do
+        assert second == {:ok, key}
+      else
+        assert second in [{:ok, key}, {:error, :unknown}]
+      end
+
+      # Either way no use is recorded: the key is as the regenerate left it.
+      row = stored(key)
+      assert row.last_used_at == nil
+      assert %{row | secret_hash: nil} == regenerated
+
+      # A use of the new secret is.
+      assert {:ok, %Key{}} = verify(new)
+      assert is_integer(stored(key).last_used_at)
+    end
+
+    # The update has no condition on the state, on purpose. The verify answered {:ok, key}
+    # and the sender was let in, so the use happened, and is recorded though the key has
+    # been retired meanwhile. It is the one write that lands on a retired key. It leaves
+    # updated_at alone, which stays the time the key was retired.
+    test "a use behind a retire is recorded on the retired key", %{key: key, secret: secret} do
+      from = clock()
+
+      {first, second} =
+        held(
+          fn -> ApiKeys.retire(@actor, key.id, "contract ended") end,
+          fn -> ApiKeys.verify(secret) end
+        )
+
+      times = from..clock()
+      assert {:ok, %Key{state: :retired} = retired} = first
+      row = stored(key)
+
+      if postgres?(), do: assert({:ok, _key} = second)
+
+      case second do
+        # The verify read the key before the retire committed.
+        {:ok, verified} ->
+          assert verified == key
+          assert row.last_used_at in times
+
+        # It read the key afterwards, and a refused key's use is not recorded.
+        {:error, {:retired, refused}} ->
+          assert refused == retired
+          assert row.last_used_at == nil
+      end
+
+      # In either order the retirement is as retire/3 left it.
+      assert %{row | last_used_at: nil, secret_hash: nil} == retired
+      assert Enum.map(events_of(key), & &1.action) == [:created, :retired]
     end
   end
 end

@@ -4,6 +4,7 @@ defmodule ApiKeys.VerifyTest do
   import Ecto.Query
 
   alias ApiKeys.Repo
+  alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
   alias Ecto.Adapters.SQL.Sandbox
 
@@ -26,9 +27,53 @@ defmodule ApiKeys.VerifyTest do
     :ok
   end
 
-  defp an_hour_ago, do: System.os_time(:second) - 3_600
+  defp clock, do: System.os_time(:second)
+
+  defp an_hour_ago, do: clock() - 3_600
 
   defp random_part, do: Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
+
+  defp stored(key), do: Repo.get!(Key, key.id)
+
+  defp row_counts, do: {Repo.aggregate(Key, :count), Repo.aggregate(Event, :count)}
+
+  # Verifies the secret, and answers what verify/1 answered with the span of clock readings
+  # the call was made in. verify/1 reads the clock itself, so a time it writes cannot be
+  # known exactly. It is one of these, however many seconds turned over meanwhile.
+  defp verify_timed(secret) do
+    from = clock()
+    answer = ApiKeys.verify(secret)
+    {answer, from..clock()}
+  end
+
+  # How many queries the function made. Ecto reports each query in the process that ran it,
+  # so the handler passes on only those of this test, and not those of tests running beside
+  # it. The handler is a named function: telemetry logs a notice about an anonymous one.
+  defp queries(fun) do
+    handler = {__MODULE__, make_ref()}
+    :ok = :telemetry.attach(handler, [:api_keys, :repo, :query], &__MODULE__.report/4, self())
+
+    try do
+      fun.()
+    after
+      :telemetry.detach(handler)
+    end
+
+    reported()
+  end
+
+  @doc false
+  def report(_event, _measurements, _metadata, test) do
+    if self() == test, do: send(test, :query)
+  end
+
+  defp reported(count \\ 0) do
+    receive do
+      :query -> reported(count + 1)
+    after
+      0 -> count
+    end
+  end
 
   describe "a secret that works" do
     test "answers the key it belongs to" do
@@ -192,6 +237,143 @@ defmodule ApiKeys.VerifyTest do
 
       assert {:error, {:suspended, refused}} = ApiKeys.verify(secret)
       assert refused.secret_hash == nil
+    end
+  end
+
+  # A successful verify records when the key was used, at most once a minute. The minute
+  # itself, to the second, is tested in schema_test.exs with the time as an argument: here
+  # the stored times are an hour or half a minute old, far from the boundary, so no test
+  # depends on a second turning over.
+  describe "recording the last use" do
+    test "a first use is stored, and the key is returned as it was read" do
+      {key, secret} = create!()
+
+      {answer, times} = verify_timed(secret)
+
+      assert answer == {:ok, key}
+      assert key.last_used_at == nil
+      assert stored(key).last_used_at in times
+    end
+
+    test "a second use straight after returns the time the first stored, and stores nothing" do
+      {key, secret} = create!()
+      {:ok, _first} = ApiKeys.verify(secret)
+      row = stored(key)
+
+      assert {:ok, second} = ApiKeys.verify(secret)
+      assert is_integer(row.last_used_at)
+      assert second.last_used_at == row.last_used_at
+      assert stored(key) == row
+    end
+
+    test "a use an hour old is replaced, and the key returned carries the old time" do
+      {key, secret} = create!()
+      then = an_hour_ago()
+      set!(key, last_used_at: then)
+
+      {answer, times} = verify_timed(secret)
+
+      assert {:ok, verified} = answer
+      assert verified.last_used_at == then
+      assert stored(key).last_used_at in times
+    end
+
+    test "a use half a minute old is left alone" do
+      {key, secret} = create!()
+      set!(key, last_used_at: clock() - 30)
+      row = stored(key)
+
+      assert {:ok, verified} = ApiKeys.verify(secret)
+      assert verified.last_used_at == row.last_used_at
+      assert stored(key) == row
+    end
+
+    test "changes nothing else on the key, and writes no event" do
+      {key, secret} = create!(3_600)
+      # Older times, so that an updated_at moved to now would show.
+      set!(key, inserted_at: an_hour_ago(), updated_at: an_hour_ago())
+      row = stored(key)
+      before = row_counts()
+
+      {answer, times} = verify_timed(secret)
+
+      assert {:ok, _key} = answer
+      used = stored(key)
+      assert used.last_used_at in times
+      assert used == %{row | last_used_at: used.last_used_at}
+      assert row_counts() == before
+    end
+
+    test "a refused key's use is not recorded" do
+      for last_used_at <- [nil, an_hour_ago()],
+          {reason, fields} <- [
+            suspended: [state: :suspended],
+            retired: [state: :retired],
+            expired: [expires_at: an_hour_ago()]
+          ] do
+        {key, secret} = create!()
+        set!(key, [last_used_at: last_used_at] ++ fields)
+        row = stored(key)
+
+        assert {:error, {^reason, _key}} = ApiKeys.verify(secret)
+        assert stored(key) == row
+      end
+    end
+
+    test "an unknown secret records nothing" do
+      {key, _secret} = create!()
+      row = stored(key)
+      before = row_counts()
+
+      assert ApiKeys.verify("ak_" <> random_part()) == {:error, :unknown}
+      assert stored(key) == row
+      assert row_counts() == before
+    end
+
+    test "only the key that was used is touched" do
+      {used, secret} = create!()
+      {other, _secret} = create!()
+      row = stored(other)
+
+      assert {:ok, _key} = ApiKeys.verify(secret)
+      assert is_integer(stored(used).last_used_at)
+      assert stored(other) == row
+    end
+
+    test "after a regenerate the old secret records nothing, and the new one's first use shows" do
+      {key, old} = create!()
+      {:ok, _key} = ApiKeys.verify(old)
+      {:ok, regenerated, new} = ApiKeys.regenerate(@actor, key.id)
+      assert stored(key).last_used_at == nil
+
+      assert ApiKeys.verify(old) == {:error, :unknown}
+      assert stored(key).last_used_at == nil
+
+      {answer, times} = verify_timed(new)
+
+      assert answer == {:ok, regenerated}
+      assert stored(key).last_used_at in times
+    end
+
+    # The update carries the once-a-minute rule itself, so the rows come out the same
+    # whether or not verify/1 asks first. What asking first saves is the query, and only a
+    # count of queries shows it.
+    test "a use that is not due costs the read and no second query" do
+      {key, secret} = create!()
+
+      assert queries(fn -> ApiKeys.verify(secret) end) == 2
+      assert queries(fn -> ApiKeys.verify(secret) end) == 1
+
+      set!(key, last_used_at: an_hour_ago())
+      assert queries(fn -> ApiKeys.verify(secret) end) == 2
+    end
+
+    test "a refused key and an unknown secret cost the read and no second query" do
+      {key, secret} = create!()
+      set!(key, state: :suspended)
+
+      assert queries(fn -> ApiKeys.verify(secret) end) == 1
+      assert queries(fn -> ApiKeys.verify("ak_" <> random_part()) end) == 1
     end
   end
 end

@@ -35,8 +35,8 @@ defmodule ApiKeys do
   ## State changes
 
   A key is `:active` when it is created. `suspend/2` stops it working and `unsuspend/2` makes
-  it work again. `retire/3` ends it for good: nothing changes a retired key. A key whose
-  `expires_at` has passed is `:expired`, and can only be retired.
+  it work again. `retire/3` ends it for good: no change can be made to a retired key. A key
+  whose `expires_at` has passed is `:expired`, and can only be retired.
 
   Each change writes an event in the same transaction as the change, and the key's
   `updated_at` and the event carry the same time. Suspending a suspended key, or
@@ -53,6 +53,22 @@ defmodule ApiKeys do
   the first, then sees what it left, so an event's old value is the value that was replaced.
   Two updates at the same moment are not merged: the later one wins. An update that changes
   nothing succeeds and writes nothing.
+
+  ## Last use
+
+  `verify/1` records when a key was last used, in its `last_used_at`, at most once a minute
+  for a key. An admin reads it to tell whether a key is still in use, and so whether it is
+  safe to retire. `regenerate/2` clears it, which shows whether the new secret has been
+  picked up.
+
+  Recording a use is not a change to the key: it writes no event and does not move
+  `updated_at`. It is best effort. A use that cannot be recorded is logged as a warning, and
+  the secret is verified all the same.
+
+  A use is recorded for a key that worked when its secret was checked. If the key is
+  suspended or retired in the moment between the check and the write, the use is still
+  recorded, because the sender was let in. That is the one thing that can be written to a
+  retired key.
 
   ## Listing
 
@@ -75,6 +91,8 @@ defmodule ApiKeys do
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
   alias ApiKeys.Text
+
+  require Logger
 
   # The smallest and the largest value a signed 64-bit integer holds. The time columns are
   # that wide, and so is a number the databases take as a parameter.
@@ -182,6 +200,25 @@ defmodule ApiKeys do
   Every error is a two-element tuple, so a host that matches only `{:error, _}` refuses a
   suspended, retired or expired key along with an unknown one. The second element is an atom
   for an unknown secret and a tuple for a refused key.
+
+  ## Last use
+
+  An answer of `{:ok, key}` also records that the key was used, in its `last_used_at`. It
+  does so at most once a minute for a key, so the stored time can be up to 60 seconds behind
+  the key's true last use. A key that is refused is not recorded as used.
+
+  The key returned is the key as it was read, before this use was recorded: its
+  `last_used_at` is the time stored by an earlier call, or `nil` on a first use.
+
+  Recording a use is not a change to the key. It writes no event and leaves `updated_at` as
+  it was.
+
+  It is also best effort. If the write fails, the answer is still `{:ok, key}`: a database
+  that cannot be written to does not turn a valid key away. A warning is logged that names
+  the key by its id, as in
+  `ApiKeys.verify/1: the last use of key <id> was not recorded (<error>)`, nothing is
+  retried, and the next call for the key tries again. The call can wait for the write
+  before it answers, for as long as the database makes it wait.
 
   ## Examples
 
@@ -295,7 +332,8 @@ defmodule ApiKeys do
   end
 
   @doc """
-  Retires a key for good. Its secret stops verifying, and nothing changes the key afterwards.
+  Retires a key for good. Its secret stops verifying, and no change can be made to the key
+  afterwards.
 
   An active, suspended or expired key can be retired. `actor` names who is making the change.
   `reason` is optional free text of at most 5,000 characters, counted in Unicode code points.
@@ -858,16 +896,64 @@ defmodule ApiKeys do
   defp hash(random), do: Base.encode16(:crypto.hash(:sha256, random), case: :lower)
 
   defp verify_random(random) do
-    case Repo.get_by(Key, secret_hash: hash(random)) do
-      nil ->
-        {:error, :unknown}
+    hash = hash(random)
 
-      key ->
-        case returned(key, now()) do
-          %Key{state: :active} = key -> {:ok, key}
-          %Key{state: state} = key -> {:error, {state, key}}
-        end
+    case Repo.get_by(Key, secret_hash: hash) do
+      nil -> {:error, :unknown}
+      row -> verified(row, hash, now())
     end
+  end
+
+  # The answer for the row a secret matched, at the time `now`.
+  #
+  # The clock is read once, by the caller. The one time decides the state that applies and
+  # whether a use is due, and is the time written. With a second read the state could be
+  # judged in one second and the use recorded in the next. No test can show a second read.
+  #
+  # The answer comes from the row as it was read, so the key returned carries the last-used
+  # time stored before this call, and not the one this call writes.
+  defp verified(row, hash, now) do
+    case returned(row, now) do
+      %Key{state: :active} = key ->
+        record_use(row, hash, now)
+        {:ok, key}
+
+      %Key{state: state} = key ->
+        {:error, {state, key}}
+    end
+  end
+
+  # Records the use of an active key, if one is due. Key.last_use_due?/2 is asked first, of
+  # the row in hand, so that a key in steady use costs one write a minute and not a round
+  # trip for every request. The update repeats the rule, for the calls that read the row at
+  # the same moment.
+  defp record_use(row, hash, now) do
+    if Key.last_use_due?(row, now), do: write_use(row.id, hash, now)
+
+    :ok
+  end
+
+  # Best effort. verify/1 has decided its answer by now, and a database that cannot take
+  # the write must not turn a valid key away. Whatever the update raises is logged and
+  # dropped, a timeout included. Nothing is retried: the stored time stays as it was, and
+  # the next verify of the key tries again. Only the update is covered. The read before it
+  # still raises, because without the read there is no answer to give.
+  #
+  # How many rows the update changed is not looked at. None is a normal outcome, when
+  # another call recorded the use first or the key has been regenerated since the read.
+  #
+  # The warning names the key by its id. It gives the exception's module and not its
+  # message: a database error's message can carry the values of the statement, and the
+  # secret's hash is one of them.
+  defp write_use(id, hash, now) do
+    Repo.update_all(Key.last_use_update(id, hash, now), [])
+    :ok
+  rescue
+    error ->
+      Logger.warning(
+        "ApiKeys.verify/1: the last use of key #{id} was not recorded " <>
+          "(#{inspect(error.__struct__)})"
+      )
   end
 
   # String keys, so the map reads the same before and after a round trip through the
