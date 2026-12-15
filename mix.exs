@@ -5,6 +5,17 @@ defmodule ApiKeys.MixProject do
     [
       app: :api_keys,
       version: "0.1.0",
+      description:
+        "Issues, stores and verifies API keys, with an audit trail, persistence on PostgreSQL or SQLite.",
+      package: [
+        licenses: ["Apache-2.0"],
+        links: %{"GitHub" => "https://github.com/shipworthy/api_keys"}
+      ],
+      docs: [
+        main: "readme",
+        extras: ["README.md", "LICENSE.md"],
+        skip_code_autolink_to: ["ApiKeys.Repo"]
+      ],
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       test_coverage: [
