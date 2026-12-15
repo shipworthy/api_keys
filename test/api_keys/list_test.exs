@@ -6,7 +6,6 @@ defmodule ApiKeys.ListTest do
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   # Who changes a key. Keys are created by someone else.
   @actor "admin@example.com"
@@ -23,7 +22,7 @@ defmodule ApiKeys.ListTest do
   # checked here and not assumed, so that a leftover row fails with its cause and not as a
   # wrong list in every test.
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
 
     assert Repo.aggregate(Key, :count) == 0, """
     The api_keys table holds rows that this test did not make, and list/1 would return them.

@@ -2,11 +2,10 @@ defmodule ApiKeysTest do
   use ExUnit.Case, async: true
 
   alias Ecto.Adapters.SQL
-  alias Ecto.Adapters.SQL.Sandbox
   alias Exqlite.Sqlite3
 
   setup do
-    :ok = Sandbox.checkout(ApiKeys.Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
   end
 
   # Read from configuration, not from ApiKeys.Repo.__adapter__/0: the compiler knows that

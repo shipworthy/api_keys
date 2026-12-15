@@ -5,12 +5,11 @@ defmodule ApiKeys.GetTest do
 
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   @actor "admin@example.com"
 
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
   end
 
   defp create!(lifetime \\ nil) do

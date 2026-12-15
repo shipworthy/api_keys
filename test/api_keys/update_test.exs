@@ -6,7 +6,6 @@ defmodule ApiKeys.UpdateTest do
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   # Who updates. Keys are created by someone else, so an event's actor shows who it is from.
   @actor "admin@example.com"
@@ -19,7 +18,7 @@ defmodule ApiKeys.UpdateTest do
   @too_long String.duplicate("a", @description_max + 1)
 
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
   end
 
   # A key named "sensor", described as "on the roof".

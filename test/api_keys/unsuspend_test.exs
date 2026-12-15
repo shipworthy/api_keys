@@ -6,7 +6,6 @@ defmodule ApiKeys.UnsuspendTest do
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   # Who unsuspends. Keys are created by someone else, so an event's actor shows who it is
   # from.
@@ -14,7 +13,7 @@ defmodule ApiKeys.UnsuspendTest do
   @creator "creator@example.com"
 
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
   end
 
   defp create!(lifetime \\ nil) do

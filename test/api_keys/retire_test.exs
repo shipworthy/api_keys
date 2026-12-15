@@ -6,7 +6,6 @@ defmodule ApiKeys.RetireTest do
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
-  alias Ecto.Adapters.SQL.Sandbox
 
   # Who retires. Keys are created by someone else, so an event's actor shows who it is from.
   @actor "admin@example.com"
@@ -16,7 +15,7 @@ defmodule ApiKeys.RetireTest do
   @reason_max 5_000
 
   setup do
-    :ok = Sandbox.checkout(Repo)
+    :ok = ApiKeys.TestSandbox.checkout()
   end
 
   defp create!(lifetime \\ nil) do
