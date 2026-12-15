@@ -1,8 +1,16 @@
 # ApiKeys
 
-API keys for machine callers: generation, hashing, state changes and an audit trail, stored
-in PostgreSQL or SQLite. It has no HTTP or UI code; your application calls it from its own
-plug and admin screens.
+If your service needs to issue, store, maintain and verify API keys, this package will take care of a lot of the nitty gritty for you.
+
+Here are the functions implemented by the `ApiKeys` module:
+
+- `create()` an API key, that you can then give out to your API client. ApiKeys will store the API key's hash in its PostgreSQL or SQLite db.
+- `verify()` an API key presented by a client when the client calls your API. This will check the API key against the hashes stored in ApiKeys db records.
+- `list()` or `get()` API key records in your tooling, for your own system admin or your customer to manage.
+- `retire()`, `regenerate()`, `suspend()` and `unsuspend()` an API key, or `update()` its name or description.
+- `list_events()` to see the audit trail associated with an API key record.
+
+This package has no UI or HTTP code, just functions that your code can call, from your application's plugs and admin UI.
 
 ## Installation
 
@@ -18,12 +26,10 @@ Requires Elixir 1.20 or later.
 
 ## Configuration
 
-ApiKeys is an OTP application. It starts its own repo and runs its own migrations at boot,
-so you do not add `ApiKeys.Repo` to your supervision tree or run its migrations. You must
-configure the repo, or your application will not start:
+ApiKeys is an OTP application. It starts its own repo and runs its own migrations at boot, so you do not add `ApiKeys.Repo` to your supervision tree or run its migrations. You need to provide repo configuration in your app's configs, and here is an example of configuring a PostgreSQL database:
 
 ```elixir
-# config/config.exs
+# your app's config/config.exs, or config/dev.exs or config/runtime.exs, etc.
 config :api_keys, ApiKeys.Repo,
   database: "my_app",
   username: "postgres",
@@ -31,18 +37,17 @@ config :api_keys, ApiKeys.Repo,
   hostname: "localhost"
 ```
 
-On PostgreSQL the database must already exist: the package creates its tables, not the
-database. It can be your application's own: the package creates the tables `api_keys` and
-`api_key_events`, and records its migrations in `api_keys_schema_migrations`.
+On PostgreSQL the database must already exist.
 
-Secrets start with `ak_`. To change that, set `config :api_keys, prefix: "myapp_"` before
-issuing any keys: changing the prefix later stops the secrets already handed out verifying.
+We recommend using a database separate from your application's data stores, but reusing your application's own DB works as well (the package maintains its own migration table, in `api_keys_schema_migrations`, and it comes with its own connection pool).
+
+Secrets returned by `ApiKeys.create/4` (and `ApiKeys.regenerate/2`) start with human-readable prefix `ak_` (customizable by setting `config :api_keys, prefix: "myapp_"` – if you want a customization, set it before issuing keys, or expect pre-issued keys to become invalid).
 
 ## Usage
 
 ```elixir
 {:ok, key, secret} = ApiKeys.create("admin@example.com", "billing service")
-# Hand `secret` to the caller now. It is not stored and cannot be shown again.
+# Hand `secret` to the caller now. It is not stored (only its hash is) and so it cannot be shown again.
 
 case ApiKeys.verify(secret) do
   {:ok, key} -> key                      # accept the request
@@ -59,28 +64,39 @@ ApiKeys.list()
 ApiKeys.list_events(key.id)
 ```
 
-The first argument is the actor: a string naming who made the change, such as an admin's
-email. It is recorded in the key's events. It must not be blank: an actor that is empty,
-only whitespace, not valid UTF-8 or holding a NUL byte raises an `ArgumentError`.
+The first argument in the calls to `ApiKeys.create/2`, `ApiKeys.suspend/2`, `ApiKeys.unsuspend/2`, `ApiKeys.regenerate/2` and `ApiKeys.retire/3` above is the actor: a string naming who made the change, such as an admin's or logged in user's email. It is recorded in the key's audit trail.
 
 Full documentation: <https://hexdocs.pm/api_keys>.
 
-## SQLite
-
-- Add `{:ecto_sqlite3, ">= 0.17.4 and < 1.0.0"}` to your own dependencies.
-- Set `config :api_keys, adapter: Ecto.Adapters.SQLite3` in `config/config.exs`, not
-  `config/runtime.exs`: the adapter is compiled in.
-- Give `ApiKeys.Repo` a `database:` path. The file need not exist: it is created at first
-  start, with any missing directories in its path.
-- The package defaults to immediate transactions and a 5-second busy timeout; you can
-  override both.
-- Run a single instance of your application against the database file. SQLite has no lock
-  around migrations, so several instances starting at once on a database with pending
-  migrations collide, and all but one fail to start.
-- A brand-new database file can log "database is locked" once at first start. It is
-  harmless.
-
 ## PostgreSQL
 
-The package needs read committed, PostgreSQL's default isolation level. Leave
-`default_transaction_isolation` alone for the role and database the repo connects with.
+PostgreSQL is the default. The repo configuration shown above is all you need.
+
+## SQLite
+
+Add the SQLite adapter to your dependencies in `mix.exs`:
+
+```elixir
+{:ecto_sqlite3, ">= 0.17.4 and < 1.0.0"}
+```
+
+Select the adapter. This setting is compiled in, so it must go in `config/config.exs` or a file it imports, not in `config/runtime.exs`:
+
+```elixir
+config :api_keys, adapter: Ecto.Adapters.SQLite3
+```
+
+Point the repo at a database file, in place of the PostgreSQL settings above. The file is created at first start:
+
+```elixir
+config :api_keys, ApiKeys.Repo,
+  database: "/path/to/api_keys.db"
+```
+
+On SQLite the package defaults to `default_transaction_mode: :immediate` and `busy_timeout: 5_000`. To change either, set it in the same repo configuration. It also sets `journal_mode: :wal` (expected, and the adapter's own default).
+
+Run a single instance of your application against the database file. SQLite has no lock around migrations, so several instances starting at once can collide, and all but one fail to start.
+
+## License
+
+ApiKeys is licensed under the [Apache License 2.0](LICENSE.md).

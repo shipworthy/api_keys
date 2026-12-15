@@ -21,9 +21,41 @@ defmodule ApiKeys.Repo do
     # either mode, so none of them is that case today. The default is kept so that the
     # package does not depend on that: a transaction takes the write lock when it starts,
     # whatever its first statement is.
-    defp adapter_defaults, do: [default_transaction_mode: :immediate, busy_timeout: 5_000]
+    #
+    # :wal is already the adapter's default, but only for the connections of the pool. It is
+    # repeated here so that prepare_storage/1, which runs before the pool, uses it too.
+    defp adapter_defaults,
+      do: [default_transaction_mode: :immediate, busy_timeout: 5_000, journal_mode: :wal]
+
+    @doc """
+    Creates the database file, if there is none, before the pool starts.
+
+    A new SQLite file has to be switched to its journal mode once, and the switch needs the
+    file to itself. Left to the pool, every connection tries it at the same moment on a
+    brand-new file, and the ones that lose log "failed to connect: database is locked" before
+    they try again. The adapter's `storage_up/1` opens one connection, which makes the
+    switch alone, and does nothing to a file that already exists.
+
+    Best effort: a file that cannot be created is left for the repo to report when it
+    starts, as it would have been without this call.
+    """
+    @spec prepare_storage(Keyword.t()) :: :ok
+    def prepare_storage(config \\ config()) do
+      # @adapter is Ecto.Adapters.SQLite3 in this branch.
+      _ = @adapter.storage_up(config)
+      :ok
+    rescue
+      _error -> :ok
+    end
   else
     defp adapter_defaults, do: []
+
+    @doc """
+    Does nothing on PostgreSQL: the host creates the database, and nothing has to be done to
+    it before the pool starts.
+    """
+    @spec prepare_storage(Keyword.t()) :: :ok
+    def prepare_storage(_config \\ []), do: :ok
   end
 
   @impl true
