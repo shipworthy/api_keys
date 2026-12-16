@@ -330,6 +330,87 @@ defmodule ApiKeys.ConcurrencyTest do
       assert verify(first_secret) == {:error, :unknown}
       assert {:ok, %Key{}} = verify(second_secret)
     end
+
+    # export/3 changes nothing on the key, and begins with the same update all the same.
+    # It is what makes the hash in a record the key's hash at the time of the exported
+    # event. With a plain read in its place, the export below would not wait on PostgreSQL:
+    # it would read the key as it was before the regenerate, and answer a record with a
+    # hash that no secret has any more.
+    test "an export behind a regenerate answers a record with the new hash", %{key: key} do
+      {first, second} =
+        held(
+          fn -> ApiKeys.regenerate(@actor, key.id) end,
+          fn -> ApiKeys.export(@actor, key.id) end
+        )
+
+      assert {:ok, regenerated, "ak_" <> random} = first
+      assert {:ok, record} = second
+
+      # On SQLite too: the export cannot begin until the regenerate has committed.
+      assert record["secret_hash"] == sha256_hex(random)
+      assert record["secret_hint"] == regenerated.secret_hint
+      assert record["secret_hash"] == stored(key).secret_hash
+      assert Enum.map(events_of(key), & &1.action) == [:created, :regenerated, :exported]
+    end
+
+    test "a regenerate behind an export leaves the record with the hash the key had", %{
+      key: key,
+      secret: "ak_" <> random
+    } do
+      {first, second} =
+        held(
+          fn -> ApiKeys.export(@actor, key.id) end,
+          fn -> ApiKeys.regenerate(@actor, key.id) end
+        )
+
+      assert {:ok, record} = first
+      assert {:ok, regenerated, _secret} = second
+
+      # The record is of the key as it was when the exported event was written: the hash
+      # of the first secret. The regenerate waited, and its event comes after.
+      assert record["secret_hash"] == sha256_hex(random)
+      assert record["secret_hint"] == key.secret_hint
+      assert Enum.map(events_of(key), & &1.action) == [:created, :exported, :regenerated]
+
+      # The key has moved on since, and the record has not.
+      row = stored(key)
+      assert row.secret_hash != record["secret_hash"]
+      assert %{row | secret_hash: nil} == regenerated
+
+      assert [event] = events_of(key, :regenerated)
+      assert event.details["secret_hint"]["from"] == record["secret_hint"]
+    end
+
+    test "an export behind a retire is refused, and writes nothing", %{key: key} do
+      {first, second} =
+        held(
+          fn -> ApiKeys.retire(@actor, key.id, "contract ended") end,
+          fn -> ApiKeys.export(@actor, key.id) end
+        )
+
+      assert {:ok, %Key{state: :retired} = retired} = first
+      assert second == {:error, :retired}
+
+      assert Enum.map(events_of(key), & &1.action) == [:created, :retired]
+      assert %{stored(key) | secret_hash: nil} == retired
+    end
+
+    # The suspended answer is decided on the row the update returned, with the key held. On
+    # PostgreSQL the export began while the key was still active, so an answer taken from a
+    # read made before the wait would be a record.
+    test "an export behind a suspend is refused, and writes nothing", %{key: key} do
+      {first, second} =
+        held(
+          fn -> ApiKeys.suspend(@actor, key.id) end,
+          fn -> ApiKeys.export(@actor, key.id) end
+        )
+
+      assert {:ok, %Key{state: :suspended} = suspended} = first
+      assert second == {:error, :suspended}
+
+      assert Enum.map(events_of(key), & &1.action) == [:created, :suspended]
+      assert %{stored(key) | secret_hash: nil} == suspended
+    end
   end
 
   describe "twenty at once:" do
@@ -385,6 +466,41 @@ defmodule ApiKeys.ConcurrencyTest do
       assert sha256_hex(random) == row.secret_hash
       assert binary_part(random, 0, 4) == row.secret_hint
       assert verify(original) == {:error, :unknown}
+    end
+
+    test "exports of one key answer the same record, write an event each and leave the key", %{
+      key: key
+    } do
+      # An older time, so that an export that set updated_at would show.
+      then = clock() - 3_600
+
+      unboxed(fn ->
+        {1, _} = Repo.update_all(from(k in Key, where: k.id == ^key.id), set: [updated_at: then])
+      end)
+
+      row = stored(key)
+      from = clock()
+
+      answers = race(List.duplicate(fn -> ApiKeys.export(@actor, key.id, "to us-east") end, 20))
+
+      assert length(answers) == 20
+      assert [{:ok, record}] = Enum.uniq(answers)
+      assert record["source_id"] == key.id
+      assert record["secret_hash"] == row.secret_hash
+      assert record["export_notes"] == "to us-east"
+
+      events = events_of(key, :exported)
+      assert length(events) == 20
+
+      for event <- events do
+        assert event.actor == @actor
+        assert event.details == %{"export_notes" => "to us-east"}
+        assert event.inserted_at in from..clock()
+      end
+
+      # Twenty exports, and the key is as it was: updated_at included.
+      assert stored(key) == row
+      assert row.updated_at == then
     end
 
     test "renames and a retire: nothing is renamed after the retire", %{key: key} do

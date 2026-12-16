@@ -20,9 +20,9 @@ defmodule ApiKeys do
       config :api_keys, prefix: "ak_"
 
   It is read on every call. A prefix that is empty or not a string raises an `ArgumentError`,
-  when the application starts and from `create/4`, `regenerate/2` and `verify/1`. Changing
-  the prefix after keys have been issued stops them verifying, because senders still hold
-  the old strings.
+  when the application starts and from `create/4`, `regenerate/2`, `verify/1` and
+  `export/3`. Changing the prefix after keys have been issued stops them verifying, because
+  senders still hold the old strings.
 
   ## Keys
 
@@ -70,6 +70,16 @@ defmodule ApiKeys do
   recorded, because the sender was let in. That is the one thing that can be written to a
   retired key.
 
+  ## Copying a key
+
+  Instances that do not share a database each hold their own keys, and nothing synchronises
+  them. `export/3` answers an export record for an active key: a plain map that describes
+  the key, with the hash of its secret and without the secret. A copy of the key on another
+  instance is made from it, so that one sender can use one secret with both.
+
+  An export record is the one way a hash leaves the package. Exporting is not a change to
+  the key: it writes an `exported` event, and the key's `updated_at` stays where it was.
+
   ## Listing
 
   `list/1` returns keys, most recently updated first, and can be narrowed to some states and
@@ -86,6 +96,7 @@ defmodule ApiKeys do
 
   import Ecto.Query, only: [from: 2, where: 2, where: 3]
 
+  alias ApiKeys.ExportRecord
   alias ApiKeys.Prefix
   alias ApiKeys.Repo
   alias ApiKeys.Schema.Event
@@ -112,6 +123,31 @@ defmodule ApiKeys do
   @typedoc "An option of `list/1`."
   @type list_option ::
           {:states, [Key.state()]} | {:updated_since, integer()} | {:limit, pos_integer()}
+
+  @typedoc """
+  An export record: what `export/3` answers for a key.
+
+  A plain map with string keys, whose values are strings, integers and `nil`, so it comes
+  through JSON unchanged. How it is serialised and carried to another instance is the
+  host's business. Its fields:
+
+  - `"format_version"` - `1`. The version of the record's format: which fields a record has
+    and what they mean. It is not the version of the key or of the package
+  - `"prefix"` - the prefix configured on the instance that exported the key
+  - `"source_id"` - the id of the exported key
+  - `"name"` and `"description"` - as on the key
+  - `"secret_hint"` - as on the key: 4 characters, without the prefix
+  - `"secret_hash"` - the SHA-256 hash of the secret's random part, as 64 lower-case hex
+    characters
+  - `"expires_at"` - when the key ends, in epoch seconds, or `nil` for a key that never
+    expires. It is the end time and not a lifetime, so a copy ends when the key does
+  - `"export_notes"` - the notes given to `export/3`, or `""`
+
+  A record holds the hash and never the secret. The hash cannot be presented as a secret,
+  and the secret cannot be worked back from it. The record is a plain map all the same,
+  with nothing hidden from `inspect/1`: a host that logs a record logs the hash.
+  """
+  @type export_record :: %{String.t() => String.t() | integer() | nil}
 
   @doc """
   Creates a key and returns it with its secret.
@@ -470,6 +506,64 @@ defmodule ApiKeys do
   end
 
   @doc """
+  Answers an export record for an active key.
+
+  An export record is a plain map that describes the key: what another instance of the
+  package, with a database of its own, needs to make a copy that accepts the same secret.
+  It holds the hash of the secret and never the secret. `t:export_record/0` gives its
+  fields.
+
+  `actor` names who is exporting the key, and is recorded in the key's `exported` event.
+  `notes` is optional free text of at most 5,000 characters, counted in Unicode code points,
+  that says where the key is going, such as `"eu-west to us-east"`. The notes are stored as
+  given, not trimmed, in the event, and are carried in the record.
+
+  Exporting is not a change to the key. It writes the `exported` event and nothing else:
+  the key's `updated_at` stays as it was, so the key keeps its place in `list/1`.
+
+  Answers, at the first of these that applies:
+
+  - `{:error, :not_found}` when no key has that id, which includes an id that is not a UUID
+  - `{:error, :retired}` for a retired key
+  - `{:error, :expired}` for an expired key, which a suspended key whose expiry has passed
+    is too
+  - `{:error, :suspended}` for a suspended key. A copy starts active, so a copy of a
+    suspended key would work where the key itself does not
+  - `{:error, :invalid_notes}` for notes that are longer than 5,000 characters, are not a
+    string of valid UTF-8, or contain a NUL byte
+
+  Nothing is written on any error. A key that cannot be exported is answered as such even
+  when the notes are invalid.
+
+  The key is held from before its hash is read until the event is written, as `regenerate/2`
+  holds it. The hash in the record is therefore the key's hash at the time of the event,
+  and a `regenerate/2` that arrives meanwhile waits.
+
+  The record is a plain map, with nothing hidden from `inspect/1`: a host that logs a
+  record logs the hash.
+
+  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
+  byte, or is empty or only whitespace. The actor is checked before the id and the notes.
+
+  ## Examples
+
+      {:ok, record} = ApiKeys.export("admin@example.com", key.id)
+
+      {:ok, record} = ApiKeys.export("admin@example.com", key.id, "eu-west to us-east")
+  """
+  @spec export(String.t(), term(), String.t()) ::
+          {:ok, export_record()}
+          | {:error, :not_found | :retired | :expired | :suspended | :invalid_notes}
+  def export(actor, id, notes \\ "") do
+    prefix = Prefix.fetch!()
+    check_actor!(actor)
+
+    with {:ok, id} <- cast_id(id) do
+      change_key(id, actor, :exported, &export_decision(&1, prefix, notes))
+    end
+  end
+
+  @doc """
   Returns keys, most recently updated first.
 
   Each key is as `get/1` returns it: its `state` is the state that applies, and it carries
@@ -488,7 +582,8 @@ defmodule ApiKeys do
   The states and the time are applied before the limit, so the limit cuts what they leave.
 
   Changing a key moves it to the top: `update/4`, `suspend/2`, `unsuspend/2`, `regenerate/2`
-  and `retire/3` all set its `updated_at`. Using a key does not. A retired key's
+  and `retire/3` all set its `updated_at`. Using a key does not, and exporting one with
+  `export/3` does not, because neither is a change to the key. A retired key's
   `updated_at` is the time it was retired, so
   `list(states: [:retired], updated_since: time)` returns the keys retired since then.
   Expiring writes nothing, so `:updated_since` cannot find keys by when they expired: read
@@ -540,10 +635,10 @@ defmodule ApiKeys do
   @doc """
   Returns the events of one key, newest first.
 
-  An event records one change to the key: who made it, when, and what it was. The shape of
-  an event's `details` is given in `ApiKeys.Schema.Event`. A key's first event is `:created`,
-  so its events, read from the last to the first, replay its history. Old names stay
-  readable here after a rename.
+  An event records one change to the key, or its export: who made it, when, and what it
+  was. The shape of an event's `details` is given in `ApiKeys.Schema.Event`. A key's first
+  event is `:created`, so its events, read from the last to the first, replay its history.
+  Old names stay readable here after a rename.
 
   An id that matches no key answers an empty list, and so does an id that is not a UUID.
 
@@ -744,11 +839,18 @@ defmodule ApiKeys do
     end
   end
 
-  # A change that depends on what the key holds: regenerate/2 and update/4. Both need the
-  # key's values before they change them, for the event's "from" and, in update/4, to see
-  # whether anything differs. The key is taken first, then `decide` is asked what to do with
-  # it, then the change and its event are written, all in one transaction. The clock is read
-  # once, for the expiry condition, the key's updated time and the event's time.
+  # A call that depends on what the key holds: regenerate/2, update/4 and export/3. The
+  # first two need the key's values before they change them, for the event's "from" and, in
+  # update/4, to see whether anything differs. The key is taken first, then `decide` is
+  # asked what to do with it, then the change and its event are written, all in one
+  # transaction. The clock is read once, for the expiry condition, the key's updated time
+  # and the event's time.
+  #
+  # export/3 changes nothing on the key, and comes through here all the same. It needs the
+  # key held from before it reads the hash until its event is written, so that the hash in
+  # the record is the key's hash at the time of the event, and it needs the same answers
+  # for a missing, a retired and an expired key. It is the one caller that writes no row of
+  # api_keys: its event and nothing else, so the key's updated_at stays where it was.
   defp change_key(id, actor, action, decide) do
     now = now()
     open = open_key(id, now)
@@ -757,7 +859,8 @@ defmodule ApiKeys do
     # lock, which PostgreSQL holds until the transaction ends, so that the row it returns is
     # still the row when the write below runs. A second call on the same key waits here,
     # then sees what the first left. Without it another call could commit between a read
-    # and the write, and an event's "from" would not be the value replaced. SQLite holds
+    # and the write, and an event's "from" would not be the value replaced, or the hash in
+    # an export record not the hash the key had when its event was written. SQLite holds
     # the write lock for the whole transaction anyway, and runs this for the row it returns.
     lock = from k in open, update: [set: [updated_at: k.updated_at]]
 
@@ -782,8 +885,8 @@ defmodule ApiKeys do
       select: k
   end
 
-  # What `decide` answered for the key that is held: an error, nothing to change, or the
-  # columns to set and the event's details.
+  # What `decide` answered for the key that is held: an error, nothing to change, the
+  # columns to set and the event's details, or an event alone and the answer to give.
   defp carry_out({:error, _reason} = error, _key, _open, _action, _actor, _now), do: error
 
   # Nothing was written, so the transaction commits with nothing in it.
@@ -799,6 +902,15 @@ defmodule ApiKeys do
     {1, [key]} = Repo.update_all(open, set: fields ++ [updated_at: now])
     insert_event!(key, action, actor, details, now)
     {:ok, returned(key, now)}
+  end
+
+  # export/3: the event, and no write to the key. No row of api_keys is written after the
+  # no-op update, which set updated_at to itself, so the key's updated_at is as it was, and
+  # the event's time is the time of the export. The answer was built by `decide` from the
+  # key while it was held. It is not a key, so nothing is taken off it here.
+  defp carry_out({:event, details, answer}, key, _open, action, actor, now) do
+    insert_event!(key, action, actor, details, now)
+    {:ok, answer}
   end
 
   # The answer when the no-op update matched no row, from the key read just afterwards. The
@@ -832,6 +944,25 @@ defmodule ApiKeys do
       else
         {:write, Keyword.new(changeset.changes), edit_details(key, changeset.changes)}
       end
+    end
+  end
+
+  # What export/3 does with the key it holds. The no-op update has already turned away a
+  # retired and an expired key, so the key here is active or suspended, and its stored state
+  # is the state that applies. The answer for a suspended key is decided on the held row,
+  # so no other call can change the key under it.
+  #
+  # The key is answered before the notes: a key that cannot be exported is said to be so
+  # whatever the notes are, as retire/3 answers a retired key before a bad reason.
+  defp export_decision(%Key{state: :suspended}, _prefix, _notes), do: {:error, :suspended}
+
+  defp export_decision(%Key{} = key, prefix, notes) do
+    if ExportRecord.notes_valid?(notes) do
+      # Built from the row as held, so the record carries the hash. That is the purpose of
+      # a record. The event carries the notes and not the hash.
+      {:event, %{"export_notes" => notes}, ExportRecord.build(key, prefix, notes)}
+    else
+      {:error, :invalid_notes}
     end
   end
 

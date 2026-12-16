@@ -254,6 +254,26 @@ defmodule ApiKeys.ListTest do
       assert ids(ApiKeys.list()) == before
     end
 
+    test "exporting it" do
+      # export/3 takes the key with an update that changes nothing, and then writes an
+      # event. Neither may set updated_at.
+      then = an_hour_ago()
+      exported = create!()
+      set!(exported, updated_at: then - 60)
+      for _ <- 1..2, do: set!(create!(), updated_at: then)
+      before = ids(ApiKeys.list())
+      {keys, events} = row_counts()
+
+      assert List.last(before) == exported.id
+      assert {:ok, _record} = ApiKeys.export(@actor, exported.id)
+      # The export was made, so the order below is that of a key that was exported.
+      assert row_counts() == {keys, events + 1}
+      assert ids(ApiKeys.list()) == before
+      assert ApiKeys.get(exported.id).updated_at == then - 60
+      # A time bound does not find it either: nothing about the key is newer.
+      assert ApiKeys.list(updated_since: then + 1) == []
+    end
+
     test "a change that finds nothing to do" do
       then = an_hour_ago()
       key = create!()
