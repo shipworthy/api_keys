@@ -20,9 +20,9 @@ defmodule ApiKeys do
       config :api_keys, prefix: "ak_"
 
   It is read on every call. A prefix that is empty or not a string raises an `ArgumentError`,
-  when the application starts and from `create/4`, `regenerate/2`, `verify/1` and
-  `export/3`. Changing the prefix after keys have been issued stops them verifying, because
-  senders still hold the old strings.
+  when the application starts and from `create/4`, `regenerate/2`, `verify/1`, `export_key/3`
+  and `import_key/2`. Changing the prefix after keys have been issued stops them verifying,
+  because senders still hold the old strings.
 
   ## Keys
 
@@ -34,8 +34,8 @@ defmodule ApiKeys do
 
   ## State changes
 
-  A key is `:active` when it is created. `suspend/2` stops it working and `unsuspend/2` makes
-  it work again. `retire/3` ends it for good: no change can be made to a retired key. A key
+  A key is `:active` when it is created or imported. `suspend/2` stops it working and
+  `unsuspend/2` makes it work again. `retire/3` ends it for good: no change can be made to a retired key. A key
   whose `expires_at` has passed is `:expired`, and can only be retired.
 
   Each change writes an event in the same transaction as the change, and the key's
@@ -73,12 +73,23 @@ defmodule ApiKeys do
   ## Copying a key
 
   Instances that do not share a database each hold their own keys, and nothing synchronises
-  them. `export/3` answers an export record for an active key: a plain map that describes
-  the key, with the hash of its secret and without the secret. A copy of the key on another
-  instance is made from it, so that one sender can use one secret with both.
+  them. `export_key/3` answers an export record for an active key: a plain map that describes
+  the key, with the hash of its secret and without the secret. `import_key/2` on another
+  instance makes a copy of the key from it, so that one sender can use one secret with
+  both. The copy is made by hand, once: the package on one instance never contacts another.
 
   An export record is the one way a hash leaves the package. Exporting is not a change to
   the key: it writes an `exported` event, and the key's `updated_at` stays where it was.
+
+  The copy is a key of its own, with a new id and a history that begins with an `imported`
+  event. Nothing follows it. Suspending, retiring, renaming or regenerating one of the two
+  does nothing to the other: a key retired on one instance still verifies on the other. A
+  key's events show that it was exported or imported, and warning an admin who is about to
+  change such a key is left to the host.
+
+  Both instances must be configured with the same prefix, and how a record is carried from
+  one to the other is the host's business. A record is not signed, so whoever carries it
+  can change it.
 
   ## Listing
 
@@ -125,7 +136,8 @@ defmodule ApiKeys do
           {:states, [Key.state()]} | {:updated_since, integer()} | {:limit, pos_integer()}
 
   @typedoc """
-  An export record: what `export/3` answers for a key.
+  An export record: what `export_key/3` answers for a key, and what `import_key/2` makes a copy
+  from.
 
   A plain map with string keys, whose values are strings, integers and `nil`, so it comes
   through JSON unchanged. How it is serialised and carried to another instance is the
@@ -141,7 +153,7 @@ defmodule ApiKeys do
     characters
   - `"expires_at"` - when the key ends, in epoch seconds, or `nil` for a key that never
     expires. It is the end time and not a lifetime, so a copy ends when the key does
-  - `"export_notes"` - the notes given to `export/3`, or `""`
+  - `"export_notes"` - the notes given to `export_key/3`, or `""`
 
   A record holds the hash and never the secret. The hash cannot be presented as a secret,
   and the secret cannot be worked back from it. The record is a plain map all the same,
@@ -547,19 +559,104 @@ defmodule ApiKeys do
 
   ## Examples
 
-      {:ok, record} = ApiKeys.export("admin@example.com", key.id)
+      {:ok, record} = ApiKeys.export_key("admin@example.com", key.id)
 
-      {:ok, record} = ApiKeys.export("admin@example.com", key.id, "eu-west to us-east")
+      {:ok, record} = ApiKeys.export_key("admin@example.com", key.id, "eu-west to us-east")
   """
-  @spec export(String.t(), term(), String.t()) ::
+  @spec export_key(String.t(), term(), String.t()) ::
           {:ok, export_record()}
           | {:error, :not_found | :retired | :expired | :suspended | :invalid_notes}
-  def export(actor, id, notes \\ "") do
+  def export_key(actor, id, notes \\ "") do
     prefix = Prefix.fetch!()
     check_actor!(actor)
 
     with {:ok, id} <- cast_id(id) do
       change_key(id, actor, :exported, &export_decision(&1, prefix, notes))
+    end
+  end
+
+  @doc """
+  Makes a key from an export record: a copy of a key that another instance exported.
+
+  `record` is what `export_key/3` answered on the other instance: a map with string keys, as it
+  is once the JSON it was carried in has been decoded. `t:export_record/0` gives its
+  fields. `actor` names who is importing the key, and is recorded in the copy's `imported`
+  event.
+
+  The copy is a key of its own. It has a new id, it is active, and it has not been used:
+  its `last_used_at` is `nil`. Its `inserted_at` and `updated_at` are the time of the
+  import. Its name, description, secret hint and `expires_at` are the record's, so it ends
+  when the key it was made from ends. It accepts the same secret, which is not returned
+  here: the package never had it, and the sender already holds it.
+
+  The copy's events begin with `imported`, which holds what a `created` event holds, the
+  record's `"source_id"` and its `"export_notes"`. The events of the key it was made from
+  are not copied, and the id is recorded and never looked up.
+
+  Nothing follows the copy. After the import the two keys are separate: a change to one
+  does nothing to the other, and importing the record again does not put that right.
+
+  Nothing in the record is trusted. Answers, at the first of these that applies:
+
+  - `{:error, :invalid_record}` for anything that is not a map, or a map with no
+    `"format_version"`, such as a record with atom keys or JSON that was not decoded
+  - `{:error, :unknown_format_version}` for a `"format_version"` other than the integer
+    `1`. Another instance may run another version of the package, and this one does not
+    guess what it was handed
+  - `{:error, :invalid_record}` for a field that is missing, a field that is not one of the
+    nine, or a value that `export_key/3` would not have written: a hash that is not 64
+    lower-case hex characters, a name that `create/4` would not store as it stands, and so
+    on. A record that `export_key/3` wrote passes, so this means the record was damaged or
+    changed on the way
+  - `{:error, :prefix_mismatch}` when the record's prefix is not the one configured here.
+    The hash covers the part of the secret after the prefix, so the copy would be stored
+    and never verify
+  - `{:error, :expired}` when the record's `"expires_at"` has passed. The copy could never
+    verify
+  - `{:error, :already_exists}` when a key here already has the record's hash, whatever
+    that key's state: the record was imported before, or it is being imported into the
+    instance it came from. Of two imports of one record at the same moment, one makes the
+    key
+
+  Nothing is written on any error.
+
+  A record is not signed. Whoever carries it from one instance to the other can change it,
+  its expiry included, and protecting it on the way is the host's business. Nothing can
+  check that the hash is the hash of a strong secret either: a record is trusted to hold
+  the hash of a secret this package made.
+
+  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
+  byte, or is empty or only whitespace. The actor is checked before the record.
+
+  ## Examples
+
+      {:ok, record} = ApiKeys.export_key("admin@example.com", key.id, "eu-west to us-east")
+      json = Jason.encode!(record)
+
+      # On the other instance:
+      {:ok, copy} = ApiKeys.import_key("admin@example.com", Jason.decode!(json))
+  """
+  @spec import_key(String.t(), term()) ::
+          {:ok, Key.t()}
+          | {:error,
+             :invalid_record
+             | :unknown_format_version
+             | :prefix_mismatch
+             | :expired
+             | :already_exists}
+  def import_key(actor, record) do
+    prefix = Prefix.fetch!()
+    check_actor!(actor)
+    # One clock read: to see whether the record's expiry has passed, and for the copy's
+    # inserted and updated times and its event.
+    now = now()
+
+    # The record is checked without the database: its fields, then its prefix, then its
+    # expiry. Only a record that passes all three reaches the insert.
+    with {:ok, fields} <- ExportRecord.parse(record),
+         :ok <- same_prefix(fields.prefix, prefix),
+         :ok <- not_expired(fields.expires_at, now) do
+      insert_copy(fields, actor, now)
     end
   end
 
@@ -583,7 +680,7 @@ defmodule ApiKeys do
 
   Changing a key moves it to the top: `update/4`, `suspend/2`, `unsuspend/2`, `regenerate/2`
   and `retire/3` all set its `updated_at`. Using a key does not, and exporting one with
-  `export/3` does not, because neither is a change to the key. A retired key's
+  `export_key/3` does not, because neither is a change to the key. A retired key's
   `updated_at` is the time it was retired, so
   `list(states: [:retired], updated_since: time)` returns the keys retired since then.
   Expiring writes nothing, so `:updated_since` cannot find keys by when they expired: read
@@ -637,8 +734,9 @@ defmodule ApiKeys do
 
   An event records one change to the key, or its export: who made it, when, and what it
   was. The shape of an event's `details` is given in `ApiKeys.Schema.Event`. A key's first
-  event is `:created`, so its events, read from the last to the first, replay its history.
-  Old names stay readable here after a rename.
+  event is `:created`, or `:imported` for a copy made by `import_key/2`, so its events, read
+  from the last to the first, replay its history. Old names stay readable here after a
+  rename.
 
   An id that matches no key answers an empty list, and so does an id that is not a UUID.
 
@@ -839,14 +937,14 @@ defmodule ApiKeys do
     end
   end
 
-  # A call that depends on what the key holds: regenerate/2, update/4 and export/3. The
+  # A call that depends on what the key holds: regenerate/2, update/4 and export_key/3. The
   # first two need the key's values before they change them, for the event's "from" and, in
   # update/4, to see whether anything differs. The key is taken first, then `decide` is
   # asked what to do with it, then the change and its event are written, all in one
   # transaction. The clock is read once, for the expiry condition, the key's updated time
   # and the event's time.
   #
-  # export/3 changes nothing on the key, and comes through here all the same. It needs the
+  # export_key/3 changes nothing on the key, and comes through here all the same. It needs the
   # key held from before it reads the hash until its event is written, so that the hash in
   # the record is the key's hash at the time of the event, and it needs the same answers
   # for a missing, a retired and an expired key. It is the one caller that writes no row of
@@ -904,7 +1002,7 @@ defmodule ApiKeys do
     {:ok, returned(key, now)}
   end
 
-  # export/3: the event, and no write to the key. No row of api_keys is written after the
+  # export_key/3: the event, and no write to the key. No row of api_keys is written after the
   # no-op update, which set updated_at to itself, so the key's updated_at is as it was, and
   # the event's time is the time of the export. The answer was built by `decide` from the
   # key while it was held. It is not a key, so nothing is taken off it here.
@@ -947,7 +1045,7 @@ defmodule ApiKeys do
     end
   end
 
-  # What export/3 does with the key it holds. The no-op update has already turned away a
+  # What export_key/3 does with the key it holds. The no-op update has already turned away a
   # retired and an expired key, so the key here is active or suspended, and its stored state
   # is the state that applies. The answer for a suspended key is decided on the held row,
   # so no other call can change the key under it.
@@ -963,6 +1061,68 @@ defmodule ApiKeys do
       {:event, %{"export_notes" => notes}, ExportRecord.build(key, prefix, notes)}
     else
       {:error, :invalid_notes}
+    end
+  end
+
+  # The record's prefix must be the one configured here. The hash covers the random part
+  # only, so a copy made under another prefix would be stored without complaint and never
+  # verify: verify/1 answers :unknown for the sender's secret before it reads the database.
+  defp same_prefix(prefix, prefix), do: :ok
+  defp same_prefix(_theirs, _ours), do: {:error, :prefix_mismatch}
+
+  # A record whose expiry has passed is refused: the copy could never verify. The rule is
+  # Key.applied_state/2's, asked of a key with that expiry, so that the second in which a
+  # record stops being importable is the second in which a key stops working.
+  defp not_expired(expires_at, now) do
+    case Key.applied_state(%Key{expires_at: expires_at}, now) do
+      :expired -> {:error, :expired}
+      :active -> :ok
+    end
+  end
+
+  # The copy and its event, in one transaction, as create/4 writes a key and its event. The
+  # id comes from the schema, which generates one, and the state from its default, active.
+  # The timestamps are set here, from the one clock read.
+  #
+  # There is no read before the insert. The unique index on the hash decides whether a key
+  # already has it, so of two imports of one record at the same moment, one makes the key.
+  # The transaction begins with a write, like every transaction of the package.
+  #
+  # The changeset is Key.changeset/3 again, though ExportRecord.parse/1 has already checked
+  # the name and the description with it: every key row is made through it.
+  defp insert_copy(fields, actor, now) do
+    changeset =
+      %Key{}
+      |> Key.changeset(fields.name, fields.description)
+      |> Ecto.Changeset.change(
+        secret_hint: fields.secret_hint,
+        secret_hash: fields.secret_hash,
+        expires_at: fields.expires_at,
+        inserted_at: now,
+        updated_at: now
+      )
+      |> Ecto.Changeset.unique_constraint(:secret_hash)
+
+    result =
+      Repo.transaction(fn ->
+        # One error is expected, and is matched: the hash is already a key's. There is no
+        # clause for any other, because only broken code can get there: the fields were
+        # checked by parse/1, and the hash's is the only constraint the changeset names.
+        # Another error therefore fails the match, and the call raises and rolls back. With
+        # a clause for any error, a name that parse/1 let through and the changeset refused
+        # would be told to an admin as a key that already exists.
+        case Repo.insert(changeset) do
+          {:ok, key} ->
+            insert_event!(key, :imported, actor, imported_details(key, fields), now)
+            key
+
+          {:error, %{errors: [secret_hash: {_message, [{:constraint, :unique} | _name]}]}} ->
+            Repo.rollback(:already_exists)
+        end
+      end)
+
+    with {:ok, key} <- result do
+      {:ok, returned(key, now)}
     end
   end
 
@@ -1096,6 +1256,16 @@ defmodule ApiKeys do
       "secret_hint" => key.secret_hint,
       "expires_at" => key.expires_at
     }
+  end
+
+  # What a created event holds, with where the copy came from: the id of the key on the
+  # instance that exported it, and the notes given there. The hint is here and the hash is
+  # not, though the record held both.
+  defp imported_details(key, fields) do
+    Map.merge(created_details(key), %{
+      "source_id" => fields.source_id,
+      "export_notes" => fields.export_notes
+    })
   end
 
   # The event carries the time of the change it records, the same one the key was given, not

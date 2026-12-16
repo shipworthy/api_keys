@@ -54,7 +54,7 @@ defmodule ApiKeys.ExportTest do
     row = stored(key)
     before = row_counts()
 
-    assert ApiKeys.export(@actor, key.id, notes) == {:error, reason}
+    assert ApiKeys.export_key(@actor, key.id, notes) == {:error, reason}
     assert stored(key) == row
     assert row_counts() == before
   end
@@ -63,7 +63,7 @@ defmodule ApiKeys.ExportTest do
     test "is a map of exactly the nine fields, with string keys" do
       {key, _secret} = create!()
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
       assert is_map(record)
       refute is_struct(record)
       assert record |> Map.keys() |> Enum.sort() == @fields
@@ -73,7 +73,7 @@ defmodule ApiKeys.ExportTest do
       {key, "ak_" <> random} = create!(3_600)
       row = stored(key)
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
 
       assert record == %{
                "format_version" => 1,
@@ -99,7 +99,7 @@ defmodule ApiKeys.ExportTest do
     test "has the end time of a key with a lifetime, and not the lifetime" do
       {key, _secret} = create!(3_600)
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
       assert record["expires_at"] == key.expires_at
       assert record["expires_at"] == key.inserted_at + 3_600
     end
@@ -107,14 +107,14 @@ defmodule ApiKeys.ExportTest do
     test "has nil for the expiry of a key that never expires" do
       {key, _secret} = create!()
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
       assert Map.fetch!(record, "expires_at") == nil
     end
 
     test "has the key's id in lower case with hyphens, whatever the case of the id given" do
       {key, _secret} = create!()
 
-      assert {:ok, record} = ApiKeys.export(@actor, String.upcase(key.id))
+      assert {:ok, record} = ApiKeys.export_key(@actor, String.upcase(key.id))
       assert record["source_id"] == key.id
       assert Ecto.UUID.cast(record["source_id"]) == {:ok, record["source_id"]}
     end
@@ -122,8 +122,8 @@ defmodule ApiKeys.ExportTest do
     test "carries the notes as given, and an empty string when none are" do
       {key, _secret} = create!()
 
-      assert {:ok, with_notes} = ApiKeys.export(@actor, key.id, "eu-west to us-east")
-      assert {:ok, without} = ApiKeys.export(@actor, key.id)
+      assert {:ok, with_notes} = ApiKeys.export_key(@actor, key.id, "eu-west to us-east")
+      assert {:ok, without} = ApiKeys.export_key(@actor, key.id)
 
       assert with_notes["export_notes"] == "eu-west to us-east"
       assert without["export_notes"] == ""
@@ -135,7 +135,7 @@ defmodule ApiKeys.ExportTest do
       {key, _secret} = create!()
       {:ok, _updated} = ApiKeys.update(@actor, key.id, "mast", "on the mast")
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
       assert record["name"] == "mast"
       assert record["description"] == "on the mast"
     end
@@ -144,7 +144,7 @@ defmodule ApiKeys.ExportTest do
       {key, _old} = create!()
       {:ok, _regenerated, "ak_" <> random} = ApiKeys.regenerate(@actor, key.id)
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
       assert record["secret_hash"] == sha256_hex(random)
       assert record["secret_hint"] == binary_part(random, 0, 4)
     end
@@ -155,7 +155,7 @@ defmodule ApiKeys.ExportTest do
       description = "line one\nline two\n\ttabbed, “quoted” – ünïcödé 東京 😀"
       {:ok, key, _secret} = ApiKeys.create(@creator, "Fühler 東京", description, 3_600)
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id, "eu-west → us-east\nby hand")
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id, "eu-west → us-east\nby hand")
 
       assert record |> Jason.encode!() |> Jason.decode!() == record
       assert record["name"] == "Fühler 東京"
@@ -165,7 +165,7 @@ defmodule ApiKeys.ExportTest do
     test "so does the record of a key that never expires, with no notes" do
       {key, _secret} = create!()
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
 
       decoded = record |> Jason.encode!() |> Jason.decode!()
       assert decoded == record
@@ -178,7 +178,7 @@ defmodule ApiKeys.ExportTest do
     test "is not in the record: its hint is the only part of it there" do
       {key, "ak_" <> random = secret} = create!(60)
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id, "eu-west to us-east")
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id, "eu-west to us-east")
       text = inspect(record, limit: :infinity, printable_limit: :infinity)
 
       # Nothing is hidden from inspect: the hash is there to be read.
@@ -198,7 +198,7 @@ defmodule ApiKeys.ExportTest do
       set!(key, updated_at: an_hour_ago())
       from = System.os_time(:second)
 
-      assert {:ok, _record} = ApiKeys.export(@actor, key.id, "eu-west to us-east")
+      assert {:ok, _record} = ApiKeys.export_key(@actor, key.id, "eu-west to us-east")
 
       assert [created, event] = events_of(key)
       assert created.action == :created
@@ -213,7 +213,7 @@ defmodule ApiKeys.ExportTest do
     test "holds an empty string for the notes when none are given" do
       {key, _secret} = create!()
 
-      assert {:ok, _record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, _record} = ApiKeys.export_key(@actor, key.id)
       assert [_created, event] = events_of(key)
       assert event.details == %{"export_notes" => ""}
     end
@@ -221,7 +221,7 @@ defmodule ApiKeys.ExportTest do
     test "stores the actor as given, untrimmed" do
       {key, _secret} = create!()
 
-      assert {:ok, _record} = ApiKeys.export(" admin@example.com ", key.id)
+      assert {:ok, _record} = ApiKeys.export_key(" admin@example.com ", key.id)
       assert [_created, event] = events_of(key)
       assert event.actor == " admin@example.com "
     end
@@ -229,8 +229,8 @@ defmodule ApiKeys.ExportTest do
     test "is written for each export of a key" do
       {key, _secret} = create!()
 
-      assert {:ok, first} = ApiKeys.export(@actor, key.id, "to us-east")
-      assert {:ok, second} = ApiKeys.export(@actor, key.id, "to ap-south")
+      assert {:ok, first} = ApiKeys.export_key(@actor, key.id, "to us-east")
+      assert {:ok, second} = ApiKeys.export_key(@actor, key.id, "to ap-south")
 
       assert [_created, first_event, second_event] = events_of(key)
       assert first_event.action == :exported
@@ -246,7 +246,7 @@ defmodule ApiKeys.ExportTest do
     test "does not hold the hash: it is in no column of any event" do
       {key, _secret} = create!()
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id, "eu-west to us-east")
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id, "eu-west to us-east")
 
       %{rows: rows} = Repo.query!("SELECT * FROM api_key_events")
       events = inspect(rows, limit: :infinity, printable_limit: :infinity)
@@ -260,7 +260,7 @@ defmodule ApiKeys.ExportTest do
     test "is read back by list_events, newest first" do
       {key, _secret} = create!()
 
-      assert {:ok, _record} = ApiKeys.export(@actor, key.id, "eu-west to us-east")
+      assert {:ok, _record} = ApiKeys.export_key(@actor, key.id, "eu-west to us-east")
 
       assert [exported, created] = ApiKeys.list_events(key.id)
       assert exported.action == :exported
@@ -276,7 +276,7 @@ defmodule ApiKeys.ExportTest do
       row = stored(key)
       {keys, events} = row_counts()
 
-      assert {:ok, _record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, _record} = ApiKeys.export_key(@actor, key.id)
 
       assert stored(key) == row
       assert stored(key).updated_at == row.updated_at
@@ -288,14 +288,14 @@ defmodule ApiKeys.ExportTest do
       set!(key, updated_at: an_hour_ago())
       before = ApiKeys.get(key.id)
 
-      assert {:ok, _record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, _record} = ApiKeys.export_key(@actor, key.id)
       assert ApiKeys.get(key.id) == before
     end
 
     test "the secret still verifies" do
       {key, secret} = create!()
 
-      assert {:ok, _record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, _record} = ApiKeys.export_key(@actor, key.id)
       assert {:ok, verified} = ApiKeys.verify(secret)
       assert verified.id == key.id
     end
@@ -357,18 +357,18 @@ defmodule ApiKeys.ExportTest do
     test "is exported once it is unsuspended" do
       {key, _secret} = create!()
       {:ok, _suspended} = ApiKeys.suspend(@actor, key.id)
-      assert ApiKeys.export(@actor, key.id) == {:error, :suspended}
+      assert ApiKeys.export_key(@actor, key.id) == {:error, :suspended}
 
       {:ok, _unsuspended} = ApiKeys.unsuspend(@actor, key.id)
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
       assert record["source_id"] == key.id
     end
 
     test "is exported when its expiry is still ahead" do
       {key, _secret} = create!(3_600)
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
       assert record["expires_at"] == key.expires_at
     end
   end
@@ -378,7 +378,7 @@ defmodule ApiKeys.ExportTest do
       create!()
       before = row_counts()
 
-      assert ApiKeys.export(@actor, Ecto.UUID.generate()) == {:error, :not_found}
+      assert ApiKeys.export_key(@actor, Ecto.UUID.generate()) == {:error, :not_found}
       assert row_counts() == before
     end
 
@@ -387,11 +387,11 @@ defmodule ApiKeys.ExportTest do
       before = row_counts()
 
       for id <- ["abc", "", "not-a-uuid", "123e4567-e89b-12d3-a456-42661417400", nil, 123, :id] do
-        assert ApiKeys.export(@actor, id) == {:error, :not_found}
+        assert ApiKeys.export_key(@actor, id) == {:error, :not_found}
       end
 
       # 16 arbitrary bytes are a UUID in its raw form, and match no key.
-      assert ApiKeys.export(@actor, "abcdefghijklmnop") == {:error, :not_found}
+      assert ApiKeys.export_key(@actor, "abcdefghijklmnop") == {:error, :not_found}
       assert row_counts() == before
     end
   end
@@ -414,8 +414,8 @@ defmodule ApiKeys.ExportTest do
       before = row_counts()
 
       for notes <- @bad_notes do
-        assert ApiKeys.export(@actor, Ecto.UUID.generate(), notes) == {:error, :not_found}
-        assert ApiKeys.export(@actor, "not-a-uuid", notes) == {:error, :not_found}
+        assert ApiKeys.export_key(@actor, Ecto.UUID.generate(), notes) == {:error, :not_found}
+        assert ApiKeys.export_key(@actor, "not-a-uuid", notes) == {:error, :not_found}
       end
 
       assert row_counts() == before
@@ -457,7 +457,7 @@ defmodule ApiKeys.ExportTest do
       for character <- ["a", "é", "😀"] do
         notes = String.duplicate(character, 5_000)
 
-        assert {:ok, record} = ApiKeys.export(@actor, key.id, notes)
+        assert {:ok, record} = ApiKeys.export_key(@actor, key.id, notes)
         assert record["export_notes"] == notes
         assert List.last(events_of(key)).details == %{"export_notes" => notes}
       end
@@ -491,7 +491,7 @@ defmodule ApiKeys.ExportTest do
       {key, _secret} = create!()
       notes = "  eu-west to us-east \n"
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id, notes)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id, notes)
       assert record["export_notes"] == notes
       assert [_created, event] = events_of(key)
       assert event.details == %{"export_notes" => notes}
@@ -501,7 +501,7 @@ defmodule ApiKeys.ExportTest do
       {key, _secret} = create!()
 
       for notes <- ["first line\nsecond line\n\tthird", " ", "\n"] do
-        assert {:ok, record} = ApiKeys.export(@actor, key.id, notes)
+        assert {:ok, record} = ApiKeys.export_key(@actor, key.id, notes)
         assert record["export_notes"] == notes
       end
     end
@@ -515,7 +515,7 @@ defmodule ApiKeys.ExportTest do
 
       for actor <- [nil, 123, :admin, ~c"admin", <<0xFF, 0xFE>>, "admin\0", "", " \t\n"] do
         assert_raise ArgumentError, ~r/\Athe actor must/, fn ->
-          ApiKeys.export(actor, key.id)
+          ApiKeys.export_key(actor, key.id)
         end
       end
 
@@ -526,14 +526,14 @@ defmodule ApiKeys.ExportTest do
 
     test "raises before the id and the notes are looked at" do
       assert_raise ArgumentError, ~r/actor must not be empty/, fn ->
-        ApiKeys.export("", "not-a-uuid", nil)
+        ApiKeys.export_key("", "not-a-uuid", nil)
       end
 
       {key, _secret} = create!()
       set!(key, state: :suspended)
 
       assert_raise ArgumentError, ~r/actor must not be empty/, fn ->
-        ApiKeys.export("", key.id, nil)
+        ApiKeys.export_key("", key.id, nil)
       end
     end
   end

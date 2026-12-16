@@ -17,8 +17,9 @@ defmodule ApiKeys.Schema.Key do
     most once a minute, so it can be up to 60 seconds behind the true last use, and it is
     set back to `nil` when the secret is regenerated
   - `expires_at` - when the key stops working, or `nil` for a key that never expires
-  - `inserted_at` / `updated_at` - when the key was created, and when it was last changed.
-    Using a key does not move `updated_at`
+  - `inserted_at` / `updated_at` - when the key was created, or imported if it is a copy
+    made by `ApiKeys.import_key/2`, and when it was last changed. Using a key does not move
+    `updated_at`
 
   Every time is an integer count of Unix epoch seconds.
   """

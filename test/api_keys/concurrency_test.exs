@@ -87,6 +87,44 @@ defmodule ApiKeys.ConcurrencyTest do
 
   defp clock, do: System.os_time(:second)
 
+  # An export record of the setup key that can be imported here. The setup key is committed
+  # and holds the record's hash, so an import would find it taken. The key is therefore
+  # regenerated after the export, which gives it another hash and leaves the record's
+  # free, as it is on an instance that has never seen the key. Both calls are on real
+  # connections, like the key itself.
+  #
+  # What imports of the record leave is deleted when the test ends: the copies, and their
+  # events first. They are committed, the module's cleanup deletes the setup key only and
+  # then counts the rows, and list_test.exs refuses to run on a table that holds rows it
+  # did not make. This is an on_exit and not an `after` in the test: a task that raises
+  # takes the test's process with it, and an `after` does not run then. It is registered
+  # after the module's cleanup, and ExUnit runs the last one registered first.
+  defp free_record!(key) do
+    {:ok, record} = unboxed(fn -> ApiKeys.export_key(@actor, key.id) end)
+    on_exit(fn -> delete_copies!(record, key) end)
+    {:ok, _key, _secret} = unboxed(fn -> ApiKeys.regenerate(@actor, key.id) end)
+    record
+  end
+
+  # The keys that have the record's hash, the setup key left out.
+  defp copies(record, key) do
+    from k in Key, where: k.secret_hash == ^record["secret_hash"] and k.id != ^key.id
+  end
+
+  # Deletes the copies made from a record, and their events first.
+  #
+  # The setup key is left out by its id. If it was not regenerated, the record's hash is
+  # still its own, and a cleanup by the hash alone would delete it: the module's cleanup
+  # would then fail on its count of one key, on top of the failure that mattered.
+  defp delete_copies!(record, key) do
+    unboxed(fn ->
+      ids = select(copies(record, key), [k], k.id)
+
+      Repo.delete_all(from e in Event, where: e.key_id in subquery(ids))
+      Repo.delete_all(copies(record, key))
+    end)
+  end
+
   # Read from configuration, not from ApiKeys.Repo.__adapter__/0, which the compiler knows
   # the one answer of.
   defp postgres?, do: Application.get_env(:api_keys, :adapter) != Ecto.Adapters.SQLite3
@@ -331,7 +369,7 @@ defmodule ApiKeys.ConcurrencyTest do
       assert {:ok, %Key{}} = verify(second_secret)
     end
 
-    # export/3 changes nothing on the key, and begins with the same update all the same.
+    # export_key/3 changes nothing on the key, and begins with the same update all the same.
     # It is what makes the hash in a record the key's hash at the time of the exported
     # event. With a plain read in its place, the export below would not wait on PostgreSQL:
     # it would read the key as it was before the regenerate, and answer a record with a
@@ -340,7 +378,7 @@ defmodule ApiKeys.ConcurrencyTest do
       {first, second} =
         held(
           fn -> ApiKeys.regenerate(@actor, key.id) end,
-          fn -> ApiKeys.export(@actor, key.id) end
+          fn -> ApiKeys.export_key(@actor, key.id) end
         )
 
       assert {:ok, regenerated, "ak_" <> random} = first
@@ -359,7 +397,7 @@ defmodule ApiKeys.ConcurrencyTest do
     } do
       {first, second} =
         held(
-          fn -> ApiKeys.export(@actor, key.id) end,
+          fn -> ApiKeys.export_key(@actor, key.id) end,
           fn -> ApiKeys.regenerate(@actor, key.id) end
         )
 
@@ -385,7 +423,7 @@ defmodule ApiKeys.ConcurrencyTest do
       {first, second} =
         held(
           fn -> ApiKeys.retire(@actor, key.id, "contract ended") end,
-          fn -> ApiKeys.export(@actor, key.id) end
+          fn -> ApiKeys.export_key(@actor, key.id) end
         )
 
       assert {:ok, %Key{state: :retired} = retired} = first
@@ -402,7 +440,7 @@ defmodule ApiKeys.ConcurrencyTest do
       {first, second} =
         held(
           fn -> ApiKeys.suspend(@actor, key.id) end,
-          fn -> ApiKeys.export(@actor, key.id) end
+          fn -> ApiKeys.export_key(@actor, key.id) end
         )
 
       assert {:ok, %Key{state: :suspended} = suspended} = first
@@ -411,9 +449,56 @@ defmodule ApiKeys.ConcurrencyTest do
       assert Enum.map(events_of(key), & &1.action) == [:created, :suspended]
       assert %{stored(key) | secret_hash: nil} == suspended
     end
+
+    # The unique index on the hash decides whether a key already has it, and not a read
+    # made beforehand. On PostgreSQL the second import's insert waits for the first, which
+    # has inserted the hash and not yet committed, and is refused when it commits.
+    test "an import behind an import of the same record is refused", %{key: key} do
+      record = free_record!(key)
+
+      {first, second} =
+        held(
+          fn -> ApiKeys.import_key(@actor, record) end,
+          fn -> ApiKeys.import_key(@actor, record) end
+        )
+
+      assert {:ok, %Key{} = copy} = first
+      assert second == {:error, :already_exists}
+
+      assert [row] = unboxed(fn -> Repo.all(copies(record, key)) end)
+      assert row.id == copy.id
+      assert Enum.map(events_of(copy), & &1.action) == [:imported]
+    end
   end
 
   describe "twenty at once:" do
+    test "imports of one record make one key, and the others answer :already_exists", %{
+      key: key,
+      secret: secret
+    } do
+      record = free_record!(key)
+
+      answers = race(List.duplicate(fn -> ApiKeys.import_key(@actor, record) end, 20))
+
+      assert length(answers) == 20
+      assert [{:ok, %Key{} = copy}] = Enum.filter(answers, &match?({:ok, _key}, &1))
+      assert Enum.count(answers, &(&1 == {:error, :already_exists})) == 19
+      assert copy.id != key.id
+
+      # One row has the record's hash, and one event says where it came from.
+      assert [row] = unboxed(fn -> Repo.all(copies(record, key)) end)
+      assert %{row | secret_hash: nil} == copy
+      assert stored(key).secret_hash != record["secret_hash"]
+
+      assert [event] = events_of(copy)
+      assert event.action == :imported
+      assert event.details["source_id"] == key.id
+
+      # The secret the setup key was created with is the copy's now.
+      assert {:ok, verified} = verify(secret)
+      assert verified.id == copy.id
+    end
+
     test "renames of one key, each to a name of its own, leave a chain of events", %{key: key} do
       answers =
         race(for n <- 1..20, do: fn -> ApiKeys.update(@actor, key.id, "name #{n}", "") end)
@@ -481,7 +566,8 @@ defmodule ApiKeys.ConcurrencyTest do
       row = stored(key)
       from = clock()
 
-      answers = race(List.duplicate(fn -> ApiKeys.export(@actor, key.id, "to us-east") end, 20))
+      answers =
+        race(List.duplicate(fn -> ApiKeys.export_key(@actor, key.id, "to us-east") end, 20))
 
       assert length(answers) == 20
       assert [{:ok, record}] = Enum.uniq(answers)

@@ -9,6 +9,7 @@ Here are the functions implemented by the `ApiKeys` module:
 - `list()` or `get()` API key records in your tooling, for your own system admin or your customer to manage.
 - `retire()`, `regenerate()`, `suspend()` and `unsuspend()` an API key, or `update()` its name or description.
 - `list_events()` to see the audit trail associated with an API key record.
+- `export_key()` an API key from one instance of your service and `import_key()` it into another, when each instance has its own database.
 
 This package has no UI or HTTP code, just functions that your code can call, from your application's plugs and admin UI.
 
@@ -67,6 +68,27 @@ ApiKeys.list_events(key.id)
 The first argument of every call that creates or changes a key is the actor: a string naming who made the change, such as an admin's or logged-in user's email. It is recorded in the key's audit trail.
 
 Full documentation: <https://hexdocs.pm/api_keys/ApiKeys.html>.
+
+## Copying a key to another instance
+
+If you run several instances of your service, each with its own ApiKeys database, a key created on one is unknown to the others. To let a client use one secret with two instances, export the key on the first and import it on the second:
+
+```elixir
+# On the instance that has the key:
+{:ok, record} = ApiKeys.export_key("admin@example.com", key.id, "eu-west to us-east")
+json = Jason.encode!(record)
+
+# Carry `json` to the other instance yourself. There:
+{:ok, copy} = ApiKeys.import_key("admin@example.com", Jason.decode!(json))
+```
+
+The record is a plain map that holds the hash of the secret, never the secret itself. The copy is a new key with its own id and its own audit trail, and it accepts the same secret.
+
+Things to know:
+
+- Both instances must be configured with the same prefix. Otherwise `import_key` answers `{:error, :prefix_mismatch}`.
+- Nothing is synchronised afterwards. Suspending, retiring, renaming or regenerating the key on one instance does nothing to its copy on the other: a key retired on one still works on the other.
+- The record is not signed. Whoever carries it can change it, so protect it on the way as you would any credential-related data.
 
 ## SQLite
 

@@ -87,15 +87,53 @@ defmodule ApiKeys.PrefixTest do
 
     test "is the prefix in an export record: the one configured when the key is exported" do
       {:ok, key, _secret} = ApiKeys.create(@actor, "sensor")
-      assert {:ok, %{"prefix" => "ak_"}} = ApiKeys.export(@actor, key.id)
+      assert {:ok, %{"prefix" => "ak_"}} = ApiKeys.export_key(@actor, key.id)
 
       put_prefix("shipworthy_live_")
 
-      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert {:ok, record} = ApiKeys.export_key(@actor, key.id)
       assert record["prefix"] == "shipworthy_live_"
       # The prefix is not part of the hint or of what the hash covers.
       assert record["secret_hint"] == key.secret_hint
       assert record["secret_hash"] == Repo.get!(Key, key.id).secret_hash
+    end
+
+    test "must be the prefix of a record that is imported" do
+      # Exported under ak_. The key is regenerated so that the record's hash is free, as it
+      # is on another instance.
+      {:ok, key, secret} = ApiKeys.create(@actor, "sensor")
+      {:ok, record} = ApiKeys.export_key(@actor, key.id)
+      {:ok, _key, _new_secret} = ApiKeys.regenerate(@actor, key.id)
+      counts = {Repo.aggregate(Key, :count), Repo.aggregate(Event, :count)}
+
+      put_prefix("tk_")
+
+      # A copy made here would be stored and never verify: the sender's secret starts with
+      # ak_, and verify answers :unknown for it before it reads the database.
+      assert ApiKeys.import_key(@actor, record) == {:error, :prefix_mismatch}
+      assert {Repo.aggregate(Key, :count), Repo.aggregate(Event, :count)} == counts
+      assert ApiKeys.verify(secret) == {:error, :unknown}
+
+      put_prefix("ak_")
+
+      assert {:ok, copy} = ApiKeys.import_key(@actor, record)
+      assert {:ok, verified} = ApiKeys.verify(secret)
+      assert verified.id == copy.id
+    end
+
+    test "configured on both sides, lets the secret verify against the copy" do
+      put_prefix("shipworthy_live_")
+
+      {:ok, key, secret} = ApiKeys.create(@actor, "sensor")
+      {:ok, record} = ApiKeys.export_key(@actor, key.id)
+      {:ok, _key, _new_secret} = ApiKeys.regenerate(@actor, key.id)
+
+      assert record["prefix"] == "shipworthy_live_"
+      assert {:ok, copy} = ApiKeys.import_key(@actor, record)
+
+      assert String.starts_with?(secret, "shipworthy_live_")
+      assert {:ok, verified} = ApiKeys.verify(secret)
+      assert verified.id == copy.id
     end
   end
 
@@ -145,7 +183,7 @@ defmodule ApiKeys.PrefixTest do
       assert_raise ArgumentError, ~r/non-empty string/, fn -> ApiKeys.regenerate("", "abc") end
     end
 
-    test "raises from export, and no event is written" do
+    test "raises from export_key, and no event is written" do
       {:ok, key, _secret} = ApiKeys.create(@actor, "sensor")
       row = Repo.get!(Key, key.id)
       events = Repo.aggregate(Event, :count)
@@ -154,7 +192,7 @@ defmodule ApiKeys.PrefixTest do
         put_prefix(prefix)
 
         assert_raise ArgumentError, ~r/non-empty string/, fn ->
-          ApiKeys.export(@actor, key.id)
+          ApiKeys.export_key(@actor, key.id)
         end
       end
 
@@ -162,11 +200,37 @@ defmodule ApiKeys.PrefixTest do
       assert Repo.aggregate(Event, :count) == events
     end
 
-    test "is refused by export before a bad actor, an unknown id or bad notes are" do
+    test "is refused by export_key before a bad actor, an unknown id or bad notes are" do
       put_prefix("")
 
       # A bad actor raises an ArgumentError too, so the message shows which check came first.
-      assert_raise ArgumentError, ~r/non-empty string/, fn -> ApiKeys.export("", "abc", nil) end
+      assert_raise ArgumentError, ~r/non-empty string/, fn ->
+        ApiKeys.export_key("", "abc", nil)
+      end
+    end
+
+    test "raises from import_key, and nothing is written" do
+      {:ok, key, _secret} = ApiKeys.create(@actor, "sensor")
+      {:ok, record} = ApiKeys.export_key(@actor, key.id)
+      {:ok, _key, _new_secret} = ApiKeys.regenerate(@actor, key.id)
+      counts = {Repo.aggregate(Key, :count), Repo.aggregate(Event, :count)}
+
+      for prefix <- ["", nil, :ak_, 123, ~c"ak_"] do
+        put_prefix(prefix)
+
+        assert_raise ArgumentError, ~r/non-empty string/, fn ->
+          ApiKeys.import_key(@actor, record)
+        end
+      end
+
+      assert {Repo.aggregate(Key, :count), Repo.aggregate(Event, :count)} == counts
+    end
+
+    test "is refused by import_key before a bad actor or a bad record is" do
+      put_prefix("")
+
+      # A bad actor raises an ArgumentError too, so the message shows which check came first.
+      assert_raise ArgumentError, ~r/non-empty string/, fn -> ApiKeys.import_key("", nil) end
     end
 
     test "stops the application starting" do
