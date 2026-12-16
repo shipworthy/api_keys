@@ -509,10 +509,33 @@ defmodule ApiKeys.SchemaTest do
     test "each action is read back as an atom" do
       key = insert_key!()
 
-      for action <- [:created, :suspended, :unsuspended, :retired, :regenerated, :updated] do
+      for action <- [
+            :created,
+            :suspended,
+            :unsuspended,
+            :retired,
+            :regenerated,
+            :updated,
+            :exported
+          ] do
         inserted = insert_event!(key, action: action)
         assert Repo.get!(Event, inserted.id).action == action
       end
+    end
+
+    test "an exported event is stored and read back, with the notes as its details" do
+      key = insert_key!()
+      details = %{"export_notes" => "eu-west to us-east"}
+
+      inserted = insert_event!(key, action: :exported, details: details)
+      event = Repo.get!(Event, inserted.id)
+
+      assert event.action == :exported
+      assert event.details == details
+
+      # In the database the action is the plain string, as the migration's column has it.
+      assert %{rows: [["exported"]]} =
+               Repo.query!("SELECT action FROM api_key_events WHERE id = #{inserted.id}")
     end
 
     test "an unknown action cannot be stored" do

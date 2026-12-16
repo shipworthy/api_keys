@@ -3,6 +3,7 @@ defmodule ApiKeys.PrefixTest do
   use ExUnit.Case, async: false
 
   alias ApiKeys.Repo
+  alias ApiKeys.Schema.Event
   alias ApiKeys.Schema.Key
 
   @actor "admin@example.com"
@@ -83,6 +84,19 @@ defmodule ApiKeys.PrefixTest do
       assert secret =~ ~r/\Atk_[0-9a-f]{64}\z/
       assert ApiKeys.verify(secret) == {:ok, regenerated}
     end
+
+    test "is the prefix in an export record: the one configured when the key is exported" do
+      {:ok, key, _secret} = ApiKeys.create(@actor, "sensor")
+      assert {:ok, %{"prefix" => "ak_"}} = ApiKeys.export(@actor, key.id)
+
+      put_prefix("shipworthy_live_")
+
+      assert {:ok, record} = ApiKeys.export(@actor, key.id)
+      assert record["prefix"] == "shipworthy_live_"
+      # The prefix is not part of the hint or of what the hash covers.
+      assert record["secret_hint"] == key.secret_hint
+      assert record["secret_hash"] == Repo.get!(Key, key.id).secret_hash
+    end
   end
 
   describe "a bad prefix" do
@@ -129,6 +143,30 @@ defmodule ApiKeys.PrefixTest do
 
       # A bad actor raises an ArgumentError too, so the message shows which check came first.
       assert_raise ArgumentError, ~r/non-empty string/, fn -> ApiKeys.regenerate("", "abc") end
+    end
+
+    test "raises from export, and no event is written" do
+      {:ok, key, _secret} = ApiKeys.create(@actor, "sensor")
+      row = Repo.get!(Key, key.id)
+      events = Repo.aggregate(Event, :count)
+
+      for prefix <- ["", nil, :ak_, 123, ~c"ak_"] do
+        put_prefix(prefix)
+
+        assert_raise ArgumentError, ~r/non-empty string/, fn ->
+          ApiKeys.export(@actor, key.id)
+        end
+      end
+
+      assert Repo.get!(Key, key.id) == row
+      assert Repo.aggregate(Event, :count) == events
+    end
+
+    test "is refused by export before a bad actor, an unknown id or bad notes are" do
+      put_prefix("")
+
+      # A bad actor raises an ArgumentError too, so the message shows which check came first.
+      assert_raise ArgumentError, ~r/non-empty string/, fn -> ApiKeys.export("", "abc", nil) end
     end
 
     test "stops the application starting" do

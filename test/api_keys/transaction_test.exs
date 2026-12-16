@@ -97,6 +97,25 @@ defmodule ApiKeys.TransactionTest do
     assert stored(key).name == "sensor"
   end
 
+  test "an export whose event cannot be written raises, and leaves the key as it was" do
+    # An export writes no row of api_keys, so there is no change to undo. What this shows is
+    # that the event is not optional: with nowhere to write it, no record is answered.
+    key = create!()
+
+    assert_undone(key, fn -> ApiKeys.export(@actor, key.id, "eu-west to us-east") end)
+    assert stored(key).state == :active
+  end
+
+  test "an export that is refused does not need the events table" do
+    # The other side of the test above: it fails at the event insert, not earlier. A
+    # suspended key is refused before any event is written, so it is still answered.
+    key = create!()
+    set!(key, state: :suspended)
+    drop_events_table!()
+
+    assert ApiKeys.export(@actor, key.id) == {:error, :suspended}
+  end
+
   test "an update with nothing to change does not need the events table" do
     # The other side of the test above: it fails at the event insert, not earlier. An update
     # that finds nothing to change inserts no event, so it still answers.
