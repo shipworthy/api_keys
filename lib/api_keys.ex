@@ -89,7 +89,9 @@ defmodule ApiKeys do
 
   Both instances must be configured with the same prefix, and how a record is carried from
   one to the other is the host's business. A record is not signed, so whoever carries it
-  can change it.
+  can change it. Nor does it go out of date when its key changes: a record exported before
+  a `regenerate/2` can be imported after it. The import makes a new key, and that key
+  accepts the secret that was replaced.
 
   ## Listing
 
@@ -435,6 +437,12 @@ defmodule ApiKeys do
   the key is unsuspended. The key's `last_used_at` is cleared, which shows whether the new
   secret has been picked up.
 
+  The old secret stops verifying on this instance, and nowhere else. A copy of the key on
+  another instance still accepts it. So does a key made later from an export record that
+  `export_key/3` answered before this call: `import_key/2` takes such a record, here or on
+  another instance. After a secret has leaked, destroy the records exported from the key
+  as well, and see to the copies made from them.
+
   `actor` names who is making the change, and is recorded in the key's `regenerated` event
   with the old and the new secret hint.
 
@@ -595,6 +603,11 @@ defmodule ApiKeys do
 
   Nothing follows the copy. After the import the two keys are separate: a change to one
   does nothing to the other, and importing the record again does not put that right.
+
+  A record stays good after the key it was exported from changes. `regenerate/2` gives
+  that key another hash and frees the one in the record. So a record exported before a
+  `regenerate/2` is imported after it, here or on another instance. The import makes a
+  new key, and the secret that was replaced verifies again, against that key.
 
   Nothing in the record is trusted. Answers, at the first of these that applies:
 
