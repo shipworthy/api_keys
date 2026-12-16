@@ -255,7 +255,7 @@ defmodule ApiKeys.ListTest do
     end
 
     test "exporting it" do
-      # export/3 takes the key with an update that changes nothing, and then writes an
+      # export_key/3 takes the key with an update that changes nothing, and then writes an
       # event. Neither may set updated_at.
       then = an_hour_ago()
       exported = create!()
@@ -265,7 +265,7 @@ defmodule ApiKeys.ListTest do
       {keys, events} = row_counts()
 
       assert List.last(before) == exported.id
-      assert {:ok, _record} = ApiKeys.export(@actor, exported.id)
+      assert {:ok, _record} = ApiKeys.export_key(@actor, exported.id)
       # The export was made, so the order below is that of a key that was exported.
       assert row_counts() == {keys, events + 1}
       assert ids(ApiKeys.list()) == before

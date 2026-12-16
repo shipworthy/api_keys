@@ -516,7 +516,8 @@ defmodule ApiKeys.SchemaTest do
             :retired,
             :regenerated,
             :updated,
-            :exported
+            :exported,
+            :imported
           ] do
         inserted = insert_event!(key, action: action)
         assert Repo.get!(Event, inserted.id).action == action
@@ -535,6 +536,28 @@ defmodule ApiKeys.SchemaTest do
 
       # In the database the action is the plain string, as the migration's column has it.
       assert %{rows: [["exported"]]} =
+               Repo.query!("SELECT action FROM api_key_events WHERE id = #{inserted.id}")
+    end
+
+    test "an imported event is stored and read back, with where the copy came from" do
+      key = insert_key!()
+
+      details = %{
+        "name" => "sensor",
+        "description" => "on the roof",
+        "secret_hint" => "3f9a",
+        "expires_at" => nil,
+        "source_id" => Ecto.UUID.generate(),
+        "export_notes" => "eu-west to us-east"
+      }
+
+      inserted = insert_event!(key, action: :imported, details: details)
+      event = Repo.get!(Event, inserted.id)
+
+      assert event.action == :imported
+      assert event.details == details
+
+      assert %{rows: [["imported"]]} =
                Repo.query!("SELECT action FROM api_key_events WHERE id = #{inserted.id}")
     end
 

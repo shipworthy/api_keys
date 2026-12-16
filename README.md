@@ -9,6 +9,7 @@ Here are the functions implemented by the `ApiKeys` module:
 - `list()` or `get()` API key records in your tooling, for your own system admin or your customer to manage.
 - `retire()`, `regenerate()`, `suspend()` and `unsuspend()` an API key, or `update()` its name or description.
 - `list_events()` to see the audit trail associated with an API key record.
+- `export_key()` from one instance of your service and `import_key()` into another, when each instance has its own database.
 
 This package has no UI or HTTP code, just functions that your code can call, from your application's plugs and admin UI.
 

@@ -102,7 +102,7 @@ defmodule ApiKeys.TransactionTest do
     # that the event is not optional: with nowhere to write it, no record is answered.
     key = create!()
 
-    assert_undone(key, fn -> ApiKeys.export(@actor, key.id, "eu-west to us-east") end)
+    assert_undone(key, fn -> ApiKeys.export_key(@actor, key.id, "eu-west to us-east") end)
     assert stored(key).state == :active
   end
 
@@ -113,7 +113,7 @@ defmodule ApiKeys.TransactionTest do
     set!(key, state: :suspended)
     drop_events_table!()
 
-    assert ApiKeys.export(@actor, key.id) == {:error, :suspended}
+    assert ApiKeys.export_key(@actor, key.id) == {:error, :suspended}
   end
 
   test "an update with nothing to change does not need the events table" do
@@ -135,6 +135,39 @@ defmodule ApiKeys.TransactionTest do
       ApiKeys.create(@actor, "sensor")
     end
 
+    assert Repo.aggregate(Key, :count) == keys
+  end
+
+  test "an import whose event cannot be written leaves no key" do
+    # The record's hash has to be free here. While the key it was exported from still has
+    # it, the import is refused at the key insert and never reaches the event, so nothing
+    # would raise. The key is therefore regenerated, which gives it another hash. The
+    # export and the regenerate write events of their own, so they come before the table
+    # goes.
+    key = create!()
+    {:ok, record} = ApiKeys.export_key(@actor, key.id)
+    {:ok, _key, _secret} = ApiKeys.regenerate(@actor, key.id)
+    keys = Repo.aggregate(Key, :count)
+    drop_events_table!()
+
+    assert_raise missing_table_error(), ~r/api_key_events/, fn ->
+      ApiKeys.import_key(@actor, record)
+    end
+
+    # The copy was inserted before its event failed, and went with it.
+    assert Repo.aggregate(Key, :count) == keys
+    assert Repo.get_by(Key, secret_hash: record["secret_hash"]) == nil
+  end
+
+  test "an import that is refused does not need the events table" do
+    # The other side of the test above: it fails at the event insert, not earlier. A record
+    # whose hash a key still has is refused at the key insert, so it is still answered.
+    key = create!()
+    {:ok, record} = ApiKeys.export_key(@actor, key.id)
+    keys = Repo.aggregate(Key, :count)
+    drop_events_table!()
+
+    assert ApiKeys.import_key(@actor, record) == {:error, :already_exists}
     assert Repo.aggregate(Key, :count) == keys
   end
 
