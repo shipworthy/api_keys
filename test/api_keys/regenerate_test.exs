@@ -135,7 +135,7 @@ defmodule ApiKeys.RegenerateTest do
                  updated_at: was.updated_at
              } == was
 
-      # Said field by field too, for the fields the design names.
+      # Said field by field too.
       assert regenerated.id == key.id
       assert regenerated.name == "sensor"
       assert regenerated.description == "on the roof"

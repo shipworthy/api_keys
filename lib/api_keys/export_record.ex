@@ -5,9 +5,8 @@ defmodule ApiKeys.ExportRecord do
   # for a key, from which ApiKeys.import_key/2 on another instance makes a copy.
   # `ApiKeys.export_record/0` documents the fields for a host.
   #
-  # The format is written down twice here, once by build/3 and once by parse/1. What holds
-  # the two together is a test: a record that export_key/3 answered, taken through JSON, is
-  # imported.
+  # The format is written down twice here, once by build/3 and once by parse/1. A round-trip
+  # test holds the two together.
 
   alias ApiKeys.Schema.Key
   alias ApiKeys.Text
@@ -18,7 +17,7 @@ defmodule ApiKeys.ExportRecord do
   @format_version 1
 
   # The most code points export notes may have. They are copied into an event on each side,
-  # and an event should stay small. The same cap as the reason given to ApiKeys.retire/3.
+  # and an event should stay small.
   @notes_max 5_000
 
   # The largest value a signed 64-bit integer holds. The expires_at column is that wide.
@@ -150,16 +149,12 @@ defmodule ApiKeys.ExportRecord do
     changeset.valid? and Ecto.Changeset.fetch_change(changeset, :name) == {:ok, name}
   end
 
-  # The hint and the hash are checked for their shape, for correctness and not for safety.
-  # A hash of the wrong shape can never match what ApiKeys.verify/1 computes, so it lets no
-  # one in. Left unchecked, a hash in upper case, or with a newline after it, would be
-  # stored and answered as a key that never verifies, and the same hash in another case
-  # would get past the unique index.
+  # The hint and the hash are checked for their shape. Left unchecked, a hash in upper case,
+  # or with a newline after it, would be stored as a key that never verifies, and the same
+  # hash in another case would get past the unique index.
   #
-  # The pattern is the whole check, and is anchored with \A and \z. `$` would also match
-  # before a newline that ends the string. There is no check of the size in front of it:
-  # that would refuse the newline before the pattern was asked, and a test could no longer
-  # tell \z from $.
+  # The pattern is anchored with \A and \z: `$` would also match before a newline that ends
+  # the string.
   defp hint?(hint), do: is_binary(hint) and hint =~ ~r/\A[0-9a-f]{4}\z/
 
   defp hash?(hash), do: is_binary(hash) and hash =~ ~r/\A[0-9a-f]{64}\z/

@@ -1,9 +1,8 @@
 defmodule ApiKeys.Text do
   @moduledoc false
 
-  # The check for free text that an admin types and that has a cap: the reason given to
-  # ApiKeys.retire/3 and a key's description. One function for both, so the two cannot drift
-  # apart.
+  # The check for free text that an admin types and that has a cap, such as a key's
+  # description. One function, so that its callers cannot drift apart.
 
   @doc """
   Whether `text` is a string of valid UTF-8, with no NUL byte and at most `max` code points.

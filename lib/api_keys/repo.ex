@@ -17,10 +17,6 @@ defmodule ApiKeys.Repo do
     # :immediate takes the write lock when a transaction starts. SQLite's own default,
     # :deferred, starts a transaction as a reader and fails at once if it has to become a
     # writer while another writer is active, and the busy timeout does not cover that case.
-    # Each of the package's transactions begins with a write, which waits for the lock in
-    # either mode, so none of them is that case today. The default is kept so that the
-    # package does not depend on that: a transaction takes the write lock when it starts,
-    # whatever its first statement is.
     #
     # :wal is already the adapter's default, but only for the connections of the pool. It is
     # repeated here so that prepare_storage/1, which runs before the pool, uses it too.
@@ -41,7 +37,6 @@ defmodule ApiKeys.Repo do
     """
     @spec prepare_storage(Keyword.t()) :: :ok
     def prepare_storage(config \\ config()) do
-      # @adapter is Ecto.Adapters.SQLite3 in this branch.
       _ = @adapter.storage_up(config)
       :ok
     rescue

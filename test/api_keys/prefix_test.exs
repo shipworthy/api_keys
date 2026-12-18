@@ -109,7 +109,7 @@ defmodule ApiKeys.PrefixTest do
       put_prefix("tk_")
 
       # A copy made here would be stored and never verify: the sender's secret starts with
-      # ak_, and verify answers :unknown for it before it reads the database.
+      # ak_.
       assert ApiKeys.import_key(@actor, record) == {:error, :prefix_mismatch}
       assert {Repo.aggregate(Key, :count), Repo.aggregate(Event, :count)} == counts
       assert ApiKeys.verify(secret) == {:error, :unknown}
