@@ -6,6 +6,10 @@
 	deps-get \
 	format \
 	format-check \
+	hex-pm-preview \
+	hex-pm-publish \
+	hex-pm-publish-doc \
+	hex-pm-revert \
 	lint \
 	test \
 	test-adapters \
@@ -41,6 +45,19 @@ db-setup:
 
 deps-get:
 	mix deps.get
+
+# A dry run: builds the tarball and prints its contents, publishing nothing.
+hex-pm-preview:
+	mix hex.publish --dry-run
+
+hex-pm-publish:
+	mix hex.publish
+
+hex-pm-publish-doc:
+	mix hex.publish docs
+
+hex-pm-revert:
+	mix hex.publish --revert $(PUBLISHED_VERSION)
 
 format:
 	mix format

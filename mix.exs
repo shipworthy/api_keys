@@ -4,12 +4,17 @@ defmodule ApiKeys.MixProject do
   def project do
     [
       app: :api_keys,
-      version: "0.1.0",
+      version: "0.2.0",
       description:
         "Issues, stores and verifies API keys, with an audit trail, persistence on PostgreSQL or SQLite.",
       package: [
         licenses: ["Apache-2.0"],
-        links: %{"GitHub" => "https://github.com/shipworthy/api_keys"}
+        links: %{
+          "GitHub" => "https://github.com/shipworthy/api_keys",
+          "Changelog" => "https://github.com/shipworthy/api_keys/blob/main/CHANGELOG.md"
+        },
+        source_url: "https://github.com/shipworthy/api_keys",
+        maintainers: ["Mark Markaryan"]
       ],
       docs: [
         main: "readme",
