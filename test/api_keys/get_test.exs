@@ -17,8 +17,7 @@ defmodule ApiKeys.GetTest do
     key
   end
 
-  # Writes columns of a key directly: suspend and retire do not exist yet, and a key cannot
-  # be created already expired.
+  # Writes columns of a key directly, to put it where no function can.
   defp set!(key, fields) do
     {1, _} = Repo.update_all(from(k in Key, where: k.id == ^key.id), set: fields)
     :ok

@@ -277,8 +277,8 @@ defmodule ApiKeys.ConcurrencyTest do
 
   # update/4 and regenerate/2 look at a key and then change it. Each begins with an update
   # that changes nothing and takes the key's row lock, so a second call waits for the first
-  # and then sees what it left. With a plain read in its place, every test in this block
-  # fails on PostgreSQL: the second call reads the key as it was before the first.
+  # and then sees what it left. A plain read in its place would let the second call read
+  # the key as it was before the first.
   describe "one call held open, and a second behind it:" do
     test "a rename behind a rename starts from the name the first one left", %{key: key} do
       {first, second} =
@@ -371,9 +371,7 @@ defmodule ApiKeys.ConcurrencyTest do
 
     # export_key/3 changes nothing on the key, and begins with the same update all the same.
     # It is what makes the hash in a record the key's hash at the time of the exported
-    # event. With a plain read in its place, the export below would not wait on PostgreSQL:
-    # it would read the key as it was before the regenerate, and answer a record with a
-    # hash that no secret has any more.
+    # event.
     test "an export behind a regenerate answers a record with the new hash", %{key: key} do
       {first, second} =
         held(
@@ -784,8 +782,8 @@ defmodule ApiKeys.ConcurrencyTest do
 
     # The update has no condition on the state, on purpose. The verify answered {:ok, key}
     # and the sender was let in, so the use happened, and is recorded though the key has
-    # been retired meanwhile. It is the one write that lands on a retired key. It leaves
-    # updated_at alone, which stays the time the key was retired.
+    # been retired meanwhile. It leaves updated_at alone, which stays the time the key was
+    # retired.
     test "a use behind a retire is recorded on the retired key", %{key: key, secret: secret} do
       from = clock()
 

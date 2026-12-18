@@ -408,8 +408,6 @@ defmodule ApiKeys.UpdateTest do
   end
 
   describe "an invalid description" do
-    # The same check as in create/4, through the same changeset.
-
     test "is one of 10,001 characters" do
       key = create!()
 

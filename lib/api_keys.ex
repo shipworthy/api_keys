@@ -32,11 +32,20 @@ defmodule ApiKeys do
 
   Every time is an integer count of Unix epoch seconds.
 
+  ## The actor
+
+  `create/4`, `import_key/2`, `export_key/3` and every function that changes a key take an
+  `actor` first: an opaque string naming who is making the call, such as an admin's login
+  email, which is recorded in the key's event. An actor that is not a string of valid
+  UTF-8, contains a NUL byte, or is empty or only whitespace raises an `ArgumentError`:
+  that is a mistake in the calling code. The actor is checked before the other arguments,
+  and nothing is written.
+
   ## State changes
 
   A key is `:active` when it is created or imported. `suspend/2` stops it working and
-  `unsuspend/2` makes it work again. `retire/3` ends it for good: no change can be made to a retired key. A key
-  whose `expires_at` has passed is `:expired`, and can only be retired.
+  `unsuspend/2` makes it work again. `retire/3` ends it for good: no change can be made to
+  a retired key. A key whose `expires_at` has passed is `:expired`, and can only be retired.
 
   Each change writes an event in the same transaction as the change, and the key's
   `updated_at` and the event carry the same time. Suspending a suspended key, or
@@ -61,14 +70,7 @@ defmodule ApiKeys do
   safe to retire. `regenerate/2` clears it, which shows whether the new secret has been
   picked up.
 
-  Recording a use is not a change to the key: it writes no event and does not move
-  `updated_at`. It is best effort. A use that cannot be recorded is logged as a warning, and
-  the secret is verified all the same.
-
-  A use is recorded for a key that worked when its secret was checked. If the key is
-  suspended or retired in the moment between the check and the write, the use is still
-  recorded, because the sender was let in. That is the one thing that can be written to a
-  retired key.
+  Recording a use is best effort, and is not a change to the key: see `verify/1`.
 
   ## Copying a key
 
@@ -89,9 +91,12 @@ defmodule ApiKeys do
 
   Both instances must be configured with the same prefix, and how a record is carried from
   one to the other is the host's business. A record is not signed, so whoever carries it
-  can change it. Nor does it go out of date when its key changes: a record exported before
-  a `regenerate/2` can be imported after it. The import makes a new key, and that key
-  accepts the secret that was replaced.
+  can change it, its expiry included. Nor can the package check that the hash is the hash
+  of a strong secret: a record is trusted to hold the hash of a secret this package made.
+
+  A record does not go out of date when its key changes: one exported before a
+  `regenerate/2` can be imported after it. The import makes a new key, and that key accepts
+  the secret that was replaced.
 
   ## Listing
 
@@ -193,9 +198,7 @@ defmodule ApiKeys do
 
   Nothing is written on any error.
 
-  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
-  byte, or is empty or only whitespace. That is a mistake in the calling code. The actor is
-  checked before the name, the description and the expiry, and nothing is written.
+  Raises an `ArgumentError` for an invalid actor: see [the actor](`m:ApiKeys#module-the-actor`).
 
   ## Examples
 
@@ -217,7 +220,7 @@ defmodule ApiKeys do
          {:ok, expires_at} <- expires_at(expires_after_seconds, now) do
       random = random_part()
 
-      # The timestamps are set here, from the same clock read as the expiry and the event.
+      # The timestamps are set here, from the same clock read as the expiry and the event:
       # Ecto fills a timestamp only when it has been left empty.
       changeset =
         Ecto.Changeset.change(changeset,
@@ -333,8 +336,7 @@ defmodule ApiKeys do
   the same instant, the answer can be `{:ok, key}` with a key that is `:active`. Read the
   state from the key, not from which function was called.
 
-  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
-  byte, or is empty or only whitespace. The actor is checked before the id.
+  Raises an `ArgumentError` for an invalid actor: see [the actor](`m:ApiKeys#module-the-actor`).
 
   ## Examples
 
@@ -367,8 +369,7 @@ defmodule ApiKeys do
   same instant, the answer can be `{:ok, key}` with a key that is `:suspended`. Read the
   state from the key, not from which function was called.
 
-  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
-  byte, or is empty or only whitespace. The actor is checked before the id.
+  Raises an `ArgumentError` for an invalid actor: see [the actor](`m:ApiKeys#module-the-actor`).
 
   ## Examples
 
@@ -406,8 +407,7 @@ defmodule ApiKeys do
 
   Nothing is written on any error.
 
-  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
-  byte, or is empty or only whitespace. The actor is checked before the id and the reason.
+  Raises an `ArgumentError` for an invalid actor: see [the actor](`m:ApiKeys#module-the-actor`).
 
   ## Examples
 
@@ -421,9 +421,7 @@ defmodule ApiKeys do
     check_actor!(actor)
 
     with {:ok, id} <- cast_id(id) do
-      # A reason is typed by an admin and has a rule a person can break, the cap, so a bad
-      # one is answered and never raised, unlike a bad actor. It is counted as given, not
-      # trimmed, and an empty one is fine.
+      # A reason is typed by an admin, so a bad one is answered, not raised.
       if Text.valid?(reason, @reason_max) do
         change_state(id, actor, :retired, %{"reason" => reason})
       else
@@ -441,11 +439,10 @@ defmodule ApiKeys do
   the key is unsuspended. The key's `last_used_at` is cleared, which shows whether the new
   secret has been picked up.
 
-  The old secret stops verifying on this instance, and nowhere else. A copy of the key on
-  another instance still accepts it. So does a key made later from an export record that
-  `export_key/3` answered before this call: `import_key/2` takes such a record, here or on
-  another instance. After a secret has leaked, destroy the records exported from the key
-  as well, and see to the copies made from them.
+  Copies of the key on other instances still accept the old secret, and so does a key
+  imported later, here or elsewhere, from a record exported before this call. After a secret
+  has leaked, destroy the records exported from the key as well, and see to the copies made
+  from them.
 
   `actor` names who is making the change, and is recorded in the key's `regenerated` event
   with the old and the new secret hint.
@@ -457,8 +454,7 @@ defmodule ApiKeys do
   Two calls for one key at the same moment are made one after the other. Both answer
   `{:ok, key, secret}`, and only the later secret verifies.
 
-  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
-  byte, or is empty or only whitespace. The actor is checked before the id.
+  Raises an `ArgumentError` for an invalid actor: see [the actor](`m:ApiKeys#module-the-actor`).
 
   ## Examples
 
@@ -510,9 +506,7 @@ defmodule ApiKeys do
   merged: the key ends with the name and the description of the later call, and that call's
   event records what it replaced.
 
-  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
-  byte, or is empty or only whitespace. The actor is checked before the id, the name and the
-  description.
+  Raises an `ArgumentError` for an invalid actor: see [the actor](`m:ApiKeys#module-the-actor`).
 
   ## Examples
 
@@ -534,8 +528,8 @@ defmodule ApiKeys do
 
   An export record is a plain map that describes the key: what another instance of the
   package, with a database of its own, needs to make a copy that accepts the same secret.
-  It holds the hash of the secret and never the secret. `t:export_record/0` gives its
-  fields.
+  It holds the hash of the secret and never the secret, so a host that logs a record logs
+  the hash. `t:export_record/0` gives its fields.
 
   `actor` names who is exporting the key, and is recorded in the key's `exported` event.
   `notes` is optional free text of at most 5,000 characters, counted in Unicode code points,
@@ -559,15 +553,7 @@ defmodule ApiKeys do
   Nothing is written on any error. A key that cannot be exported is answered as such even
   when the notes are invalid.
 
-  The key is held from before its hash is read until the event is written, as `regenerate/2`
-  holds it. The hash in the record is therefore the key's hash at the time of the event,
-  and a `regenerate/2` that arrives meanwhile waits.
-
-  The record is a plain map, with nothing hidden from `inspect/1`: a host that logs a
-  record logs the hash.
-
-  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
-  byte, or is empty or only whitespace. The actor is checked before the id and the notes.
+  Raises an `ArgumentError` for an invalid actor: see [the actor](`m:ApiKeys#module-the-actor`).
 
   ## Examples
 
@@ -605,13 +591,10 @@ defmodule ApiKeys do
   record's `"source_id"` and its `"export_notes"`. The events of the key it was made from
   are not copied, and the id is recorded and never looked up.
 
-  Nothing follows the copy. After the import the two keys are separate: a change to one
-  does nothing to the other, and importing the record again does not put that right.
-
-  A record stays good after the key it was exported from changes. `regenerate/2` gives
-  that key another hash and frees the one in the record. So a record exported before a
-  `regenerate/2` is imported after it, here or on another instance. The import makes a
-  new key, and the secret that was replaced verifies again, against that key.
+  After the import the two keys are separate: a change to one does nothing to the other.
+  Importing a record exported before a `regenerate/2` makes the replaced secret verify
+  again. A record is not signed, and protecting it on the way is the host's business. See
+  [copying a key](`m:ApiKeys#module-copying-a-key`).
 
   Nothing in the record is trusted. Answers, at the first of these that applies:
 
@@ -637,13 +620,7 @@ defmodule ApiKeys do
 
   Nothing is written on any error.
 
-  A record is not signed. Whoever carries it from one instance to the other can change it,
-  its expiry included, and protecting it on the way is the host's business. Nothing can
-  check that the hash is the hash of a strong secret either: a record is trusted to hold
-  the hash of a secret this package made.
-
-  Raises an `ArgumentError` for an actor that is not a string of valid UTF-8, contains a NUL
-  byte, or is empty or only whitespace. The actor is checked before the record.
+  Raises an `ArgumentError` for an invalid actor: see [the actor](`m:ApiKeys#module-the-actor`).
 
   ## Examples
 
@@ -664,8 +641,6 @@ defmodule ApiKeys do
   def import_key(actor, record) do
     prefix = Prefix.fetch!()
     check_actor!(actor)
-    # One clock read: to see whether the record's expiry has passed, and for the copy's
-    # inserted and updated times and its event.
     now = now()
 
     # The record is checked without the database: its fields, then its prefix, then its
@@ -728,14 +703,10 @@ defmodule ApiKeys do
       options!(opts, @list_options, "ApiKeys.list/1")
 
     if states == [] do
-      # No state is asked for, so no key can match, and there is nothing to ask the
-      # database.
       []
     else
-      # One clock read, for the state filter in the query and for the state each key is
-      # returned with. With two, a key the query matched as active could be returned as
-      # :expired a second later, and list(states: [:active]) would answer a key that is not
-      # active.
+      # One clock read, for the query's state filter and for the state each key is returned
+      # with, so that a key matched as active is not returned as :expired.
       now = now()
 
       from(k in Key, order_by: [desc: k.updated_at, desc: k.id], limit: ^limit)
@@ -806,9 +777,7 @@ defmodule ApiKeys do
   #
   # Everything wrong raises an ArgumentError: a bad option is a mistake in the host's code,
   # and ignoring it would hide it. `state:` typed for `states:` would quietly return keys in
-  # every state, and of an option given twice one value would quietly be dropped. That is
-  # also why this is checked here and not by a guard on the function, which would raise a
-  # FunctionClauseError for a map. Nothing is read from the database before it.
+  # every state.
   #
   # The messages name the option and never repeat a value, which may be long.
   defp options!(opts, defaults, function) do
@@ -846,9 +815,7 @@ defmodule ApiKeys do
     end
   end
 
-  # A number must fit in 64 bits. The databases take it as a parameter of that width, and
-  # with the check made here both behave the same, as with a lifetime in create/4 whose end
-  # time would not fit.
+  # A number must fit in 64 bits: the databases take it as a parameter of that width.
   defp valid_option?(:states, states), do: states?(states)
 
   defp valid_option?(:updated_since, time) do
@@ -881,8 +848,7 @@ defmodule ApiKeys do
 
   # A state change: a conditional update that names the states the key may start from, and
   # its event, in one transaction. The event is inserted only when the update changed a row,
-  # so two simultaneous suspends write one event, not two. The clock is read once, for the
-  # expiry condition, the key's updated time and the event's time.
+  # so two simultaneous suspends write one event, not two.
   defp change_state(id, actor, action, details) do
     now = now()
     {starting_states, new_state} = transition(action)
@@ -955,28 +921,21 @@ defmodule ApiKeys do
   end
 
   # A call that depends on what the key holds: regenerate/2, update/4 and export_key/3. The
-  # first two need the key's values before they change them, for the event's "from" and, in
-  # update/4, to see whether anything differs. The key is taken first, then `decide` is
-  # asked what to do with it, then the change and its event are written, all in one
-  # transaction. The clock is read once, for the expiry condition, the key's updated time
-  # and the event's time.
+  # key is taken first, then `decide` is asked what to do with it, then the change and its
+  # event are written, all in one transaction.
   #
-  # export_key/3 changes nothing on the key, and comes through here all the same. It needs the
-  # key held from before it reads the hash until its event is written, so that the hash in
-  # the record is the key's hash at the time of the event, and it needs the same answers
-  # for a missing, a retired and an expired key. It is the one caller that writes no row of
-  # api_keys: its event and nothing else, so the key's updated_at stays where it was.
+  # export_key/3 changes nothing on the key, and comes through here for the hold: the hash
+  # in its record is then the key's hash at the time of its event.
   defp change_key(id, actor, action, decide) do
     now = now()
     open = open_key(id, now)
 
     # This update changes nothing: it sets updated_at to itself. It is here for the row
-    # lock, which PostgreSQL holds until the transaction ends, so that the row it returns is
-    # still the row when the write below runs. A second call on the same key waits here,
-    # then sees what the first left. Without it another call could commit between a read
-    # and the write, and an event's "from" would not be the value replaced, or the hash in
-    # an export record not the hash the key had when its event was written. SQLite holds
-    # the write lock for the whole transaction anyway, and runs this for the row it returns.
+    # lock, which PostgreSQL holds until the transaction ends. A second call on the same key
+    # waits here, then sees what the first left. Without it another call could commit
+    # between a read and the write, and an event's "from" would not be the value replaced.
+    # SQLite holds the write lock for the whole transaction anyway, and runs this for the
+    # row it returns.
     lock = from k in open, update: [set: [updated_at: k.updated_at]]
 
     {:ok, answer} =
@@ -1009,20 +968,15 @@ defmodule ApiKeys do
 
   defp carry_out({:write, fields, details}, _key, open, action, actor, now) do
     # The write repeats the conditions of the no-op update, not retired and not expired, and
-    # must change exactly one row. While the key is held they cannot fail. They are here for
-    # the day the no-op update is taken out as dead code: a write that then found the key
-    # retired would change no row, this match would fail, and the call would raise and roll
-    # back. Without them it would change a retired key. There is no answer for "no row",
-    # because only broken code can get there.
+    # must change exactly one row. While the key is held they cannot fail, so there is no
+    # answer for "no row": the match fails, and the call raises and rolls back.
     {1, [key]} = Repo.update_all(open, [set: fields ++ [updated_at: now]], @unlogged)
     insert_event!(key, action, actor, details, now)
     {:ok, returned(key, now)}
   end
 
-  # export_key/3: the event, and no write to the key. No row of api_keys is written after the
-  # no-op update, which set updated_at to itself, so the key's updated_at is as it was, and
-  # the event's time is the time of the export. The answer was built by `decide` from the
-  # key while it was held. It is not a key, so nothing is taken off it here.
+  # export_key/3: the event, and no write to the key, so its updated_at is as it was. The
+  # answer was built by `decide` from the key while it was held.
   defp carry_out({:event, details, answer}, key, _open, action, actor, now) do
     insert_event!(key, action, actor, details, now)
     {:ok, answer}
@@ -1062,19 +1016,15 @@ defmodule ApiKeys do
     end
   end
 
-  # What export_key/3 does with the key it holds. The no-op update has already turned away a
-  # retired and an expired key, so the key here is active or suspended, and its stored state
-  # is the state that applies. The answer for a suspended key is decided on the held row,
-  # so no other call can change the key under it.
-  #
-  # The key is answered before the notes: a key that cannot be exported is said to be so
-  # whatever the notes are, as retire/3 answers a retired key before a bad reason.
+  # What export_key/3 does with the key it holds, which is active or suspended: a retired or
+  # an expired key was turned away before. The key is answered before the notes: a key that
+  # cannot be exported is said to be so whatever the notes are, as retire/3 answers a retired
+  # key before a bad reason.
   defp export_decision(%Key{state: :suspended}, _prefix, _notes), do: {:error, :suspended}
 
   defp export_decision(%Key{} = key, prefix, notes) do
     if ExportRecord.notes_valid?(notes) do
-      # Built from the row as held, so the record carries the hash. That is the purpose of
-      # a record. The event carries the notes and not the hash.
+      # The record carries the hash. The event carries the notes and not the hash.
       {:event, %{"export_notes" => notes}, ExportRecord.build(key, prefix, notes)}
     else
       {:error, :invalid_notes}
@@ -1083,7 +1033,7 @@ defmodule ApiKeys do
 
   # The record's prefix must be the one configured here. The hash covers the random part
   # only, so a copy made under another prefix would be stored without complaint and never
-  # verify: verify/1 answers :unknown for the sender's secret before it reads the database.
+  # verify.
   defp same_prefix(prefix, prefix), do: :ok
   defp same_prefix(_theirs, _ours), do: {:error, :prefix_mismatch}
 
@@ -1097,16 +1047,11 @@ defmodule ApiKeys do
     end
   end
 
-  # The copy and its event, in one transaction, as create/4 writes a key and its event. The
-  # id comes from the schema, which generates one, and the state from its default, active.
-  # The timestamps are set here, from the one clock read.
+  # The copy and its event, in one transaction. The id comes from the schema, which
+  # generates one, and the state from its default, active.
   #
   # There is no read before the insert. The unique index on the hash decides whether a key
   # already has it, so of two imports of one record at the same moment, one makes the key.
-  # The transaction begins with a write, like every transaction of the package.
-  #
-  # The changeset is Key.changeset/3 again, though ExportRecord.parse/1 has already checked
-  # the name and the description with it: every key row is made through it.
   defp insert_copy(fields, actor, now) do
     changeset =
       %Key{}
@@ -1122,12 +1067,9 @@ defmodule ApiKeys do
 
     result =
       Repo.transaction(fn ->
-        # One error is expected, and is matched: the hash is already a key's. There is no
-        # clause for any other, because only broken code can get there: the fields were
-        # checked by parse/1, and the hash's is the only constraint the changeset names.
-        # Another error therefore fails the match, and the call raises and rolls back. With
-        # a clause for any error, a name that parse/1 let through and the changeset refused
-        # would be told to an admin as a key that already exists.
+        # One error is expected, and is matched: the hash is already a key's. Any other
+        # fails the match, so the call raises and rolls back, and is not told to an admin
+        # as a key that already exists.
         case Repo.insert(changeset, @unlogged) do
           {:ok, key} ->
             insert_event!(key, :imported, actor, imported_details(key, fields), now)
@@ -1153,11 +1095,10 @@ defmodule ApiKeys do
   # An actor names who made a change, so an empty one defeats the audit trail. It is stored
   # as given, not trimmed.
   #
-  # The actor is the only text whose bad values raise. It comes from the host's code, while
-  # the name, the description and the reason are typed by an admin and are answered. Left to
-  # the databases, PostgreSQL raised on invalid UTF-8 or a NUL byte and SQLite stored most
-  # of them, so the check is made here, for both. The value is kept out of the messages: it
-  # may be long, or not printable.
+  # An invalid actor raises: it comes from the host's code, while the name, the description
+  # and the reason are typed by an admin and are answered. The check is made here because the
+  # two databases do not agree on invalid UTF-8 or a NUL byte. The value is kept out of the
+  # messages: it may be long, or not printable.
   defp check_actor!(actor) do
     cond do
       not is_binary(actor) or not String.valid?(actor) ->
@@ -1212,12 +1153,6 @@ defmodule ApiKeys do
     end
   end
 
-  # The answer for the row a secret matched, at the time `now`.
-  #
-  # The clock is read once, by the caller. The one time decides the state that applies and
-  # whether a use is due, and is the time written. With a second read the state could be
-  # judged in one second and the use recorded in the next. No test can show a second read.
-  #
   # The answer comes from the row as it was read, so the key returned carries the last-used
   # time stored before this call, and not the one this call writes.
   defp verified(row, hash, now) do
@@ -1231,10 +1166,9 @@ defmodule ApiKeys do
     end
   end
 
-  # Records the use of an active key, if one is due. Key.last_use_due?/2 is asked first, of
-  # the row in hand, so that a key in steady use costs one write a minute and not a round
-  # trip for every request. The update repeats the rule, for the calls that read the row at
-  # the same moment.
+  # Records the use of an active key, if one is due. The row in hand is asked first, so
+  # that a key in steady use costs one write a minute and not a round trip for every
+  # request.
   defp record_use(row, hash, now) do
     if Key.last_use_due?(row, now), do: write_use(row.id, hash, now)
 
@@ -1285,8 +1219,6 @@ defmodule ApiKeys do
     })
   end
 
-  # The event carries the time of the change it records, the same one the key was given, not
-  # a clock read of its own.
   defp insert_event!(key, action, actor, details, now) do
     Repo.insert!(%Event{
       key_id: key.id,

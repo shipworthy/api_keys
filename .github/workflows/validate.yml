@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep in step with .tool-versions. mix.exs requires Elixir ~> 1.20.
+        # Keep in step with .tool-versions.
         elixir: ["1.20.5"]
         otp: ["28.5"]
         adapter: ["postgres", "sqlite"]

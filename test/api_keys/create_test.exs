@@ -365,8 +365,8 @@ defmodule ApiKeys.CreateTest do
       assert event.actor == " admin@example.com "
     end
 
-    # The checks below are the package's own, so they are the same on both databases. Left
-    # to the databases, PostgreSQL raised on these values and SQLite stored most of them.
+    # The checks below are the package's own, so they are the same on both databases, which
+    # do not agree on these values.
 
     test "an actor that is not a string of valid UTF-8 raises, and nothing is written" do
       before = row_counts()
@@ -424,8 +424,7 @@ defmodule ApiKeys.CreateTest do
       assert Exception.message(error) == "the actor must be a string of valid UTF-8"
     end
 
-    # A description is typed by an admin and has a rule a person can break, the cap, so a bad
-    # one is answered and never raised, unlike a bad actor.
+    # A description is typed by an admin, so a bad one is answered, not raised.
 
     test "a description may be 10,000 characters, and is stored whole" do
       assert_description_stored(String.duplicate("a", @description_max))
