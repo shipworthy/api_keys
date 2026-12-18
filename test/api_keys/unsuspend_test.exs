@@ -194,8 +194,8 @@ defmodule ApiKeys.UnsuspendTest do
     end
 
     test "answers :expired one second after its expiry" do
-      # The other half of the boundary is tested through Key.applied_state/2, where the
-      # time is an argument.
+      # The other half of the boundary, a key that still works in its expiry second, is
+      # tested in expiry_second_test.exs.
       key = suspended!(60)
       set!(key, expires_at: System.os_time(:second) - 1)
 

@@ -78,8 +78,8 @@ defmodule ApiKeys do
   instance makes a copy of the key from it, so that one sender can use one secret with
   both. The copy is made by hand, once: the package on one instance never contacts another.
 
-  An export record is the one way a hash leaves the package. Exporting is not a change to
-  the key: it writes an `exported` event, and the key's `updated_at` stays where it was.
+  Exporting is not a change to the key: it writes an `exported` event, and the key's
+  `updated_at` stays where it was.
 
   The copy is a key of its own, with a new id and a history that begins with an `imported`
   event. Nothing follows it. Suspending, retiring, renaming or regenerating one of the two
@@ -126,6 +126,10 @@ defmodule ApiKeys do
   # The most code points a reason given to retire/3 may have. It is copied into the event,
   # and an event should stay small.
   @reason_max 5_000
+
+  # Passed to every query that has a secret's hash among its parameters. Ecto logs a query
+  # with its parameters at the debug level, and a hash does not belong in a log.
+  @unlogged [log: false]
 
   # The options list/1 and list_events/2 take, each with the value used when it is left out.
   # For states and updated_since that is nil, which means no filter. nil is not a value a
@@ -226,7 +230,7 @@ defmodule ApiKeys do
 
       {:ok, key} =
         Repo.transaction(fn ->
-          key = Repo.insert!(changeset)
+          key = Repo.insert!(changeset, @unlogged)
           insert_event!(key, :created, actor, created_details(key), now)
           key
         end)
@@ -1010,7 +1014,7 @@ defmodule ApiKeys do
     # retired would change no row, this match would fail, and the call would raise and roll
     # back. Without them it would change a retired key. There is no answer for "no row",
     # because only broken code can get there.
-    {1, [key]} = Repo.update_all(open, set: fields ++ [updated_at: now])
+    {1, [key]} = Repo.update_all(open, [set: fields ++ [updated_at: now]], @unlogged)
     insert_event!(key, action, actor, details, now)
     {:ok, returned(key, now)}
   end
@@ -1124,7 +1128,7 @@ defmodule ApiKeys do
         # Another error therefore fails the match, and the call raises and rolls back. With
         # a clause for any error, a name that parse/1 let through and the changeset refused
         # would be told to an admin as a key that already exists.
-        case Repo.insert(changeset) do
+        case Repo.insert(changeset, @unlogged) do
           {:ok, key} ->
             insert_event!(key, :imported, actor, imported_details(key, fields), now)
             key
@@ -1202,7 +1206,7 @@ defmodule ApiKeys do
   defp verify_random(random) do
     hash = hash(random)
 
-    case Repo.get_by(Key, secret_hash: hash) do
+    case Repo.get_by(Key, [secret_hash: hash], @unlogged) do
       nil -> {:error, :unknown}
       row -> verified(row, hash, now())
     end
@@ -1250,7 +1254,7 @@ defmodule ApiKeys do
   # message: a database error's message can carry the values of the statement, and the
   # secret's hash is one of them.
   defp write_use(id, hash, now) do
-    Repo.update_all(Key.last_use_update(id, hash, now), [])
+    Repo.update_all(Key.last_use_update(id, hash, now), [], @unlogged)
     :ok
   rescue
     error ->

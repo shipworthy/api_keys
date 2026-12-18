@@ -325,8 +325,7 @@ defmodule ApiKeys.ExportTest do
 
     test "answers :expired one second after its expiry" do
       # The other half of the boundary, a key that still works in its expiry second, is
-      # tested through Key.applied_state/2: against the real clock it would depend on the
-      # second not turning over between the write and the call.
+      # tested in expiry_second_test.exs.
       {key, _secret} = create!(60)
       set!(key, expires_at: System.os_time(:second) - 1)
 

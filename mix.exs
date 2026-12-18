@@ -38,16 +38,21 @@ defmodule ApiKeys.MixProject do
   defp deps do
     [
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
-      {:ecto_sql, "~> 3.10"},
+      # The floors of ecto and postgrex are the first versions with no known security
+      # advisory. ecto also comes in with ecto_sql, whose own floor for it is lower.
+      {:ecto, ">= 3.14.3 and < 4.0.0"},
+      {:ecto_sql, "~> 3.14"},
       # SQLite is optional: a host that wants it adds ecto_sqlite3 to its own dependencies.
-      {:ecto_sqlite3, ">= 0.17.4 and < 1.0.0", optional: true},
-      # exqlite comes in with ecto_sqlite3. This entry only sets a floor for it, the one
-      # nopass uses, which its README gives as the first version to read
-      # default_transaction_mode. That has not been checked here.
-      {:exqlite, ">= 0.27.0", optional: true},
+      # 0.24.0 is the first version that works with ecto 3.14.
+      {:ecto_sqlite3, ">= 0.24.0 and < 1.0.0", optional: true},
+      # exqlite comes in with ecto_sqlite3, which accepts older versions. This entry only
+      # sets a higher floor. Before 0.42.0, calls made at the same moment can fail at once
+      # with "database is locked", and not wait for the busy timeout: concurrency_test.exs
+      # fails on 0.41.0 and passes on 0.42.0.
+      {:exqlite, ">= 0.42.0 and < 1.0.0", optional: true},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
       {:jason, "~> 1.4"},
-      {:postgrex, "~> 0.17"}
+      {:postgrex, ">= 0.23.1 and < 1.0.0"}
     ]
   end
 end
