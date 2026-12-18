@@ -1,10 +1,13 @@
 defmodule ApiKeys.MixProject do
   use Mix.Project
 
+  # The tag of each release is the version with a "v" prefix: see source_ref below.
+  @version "0.2.0"
+
   def project do
     [
       app: :api_keys,
-      version: "0.2.0",
+      version: @version,
       description:
         "Issues, stores and verifies API keys, with an audit trail, persistence on PostgreSQL or SQLite.",
       package: [
