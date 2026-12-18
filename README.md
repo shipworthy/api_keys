@@ -18,7 +18,7 @@ This package has no UI or HTTP code, just functions that your code can call, fro
 ```elixir
 def deps do
   [
-    {:api_keys, "~> 0.1.0"}
+    {:api_keys, "~> 0.2"}
   ]
 end
 ```
