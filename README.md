@@ -74,7 +74,7 @@ Full documentation: <https://hexdocs.pm/api_keys/ApiKeys.html>.
 Add the SQLite adapter to your dependencies in `mix.exs`:
 
 ```elixir
-{:ecto_sqlite3, ">= 0.17.4 and < 1.0.0"}
+{:ecto_sqlite3, ">= 0.24.0 and < 1.0.0"}
 ```
 
 Select the adapter. This setting is compiled in, so it must go in `config/config.exs` or a file it imports, not in `config/runtime.exs`:

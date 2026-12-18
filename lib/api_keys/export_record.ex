@@ -53,9 +53,8 @@ defmodule ApiKeys.ExportRecord do
   @doc """
   The export record of `key`, for the configured `prefix` and the `notes` given.
 
-  `key` is the row as stored, so the record holds the key's hash. That is the point of it,
-  and the one way a hash leaves the package. The id is the key's id as stored, which is a
-  UUID in lower case with hyphens.
+  `key` is the row as stored, so the record holds the key's hash. The id is the key's id
+  as stored, which is a UUID in lower case with hyphens.
   """
   @spec build(Key.t(), String.t(), String.t()) :: ApiKeys.export_record()
   def build(%Key{} = key, prefix, notes) do
