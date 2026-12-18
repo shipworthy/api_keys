@@ -19,7 +19,8 @@ defmodule ApiKeys.MixProject do
       docs: [
         main: "readme",
         extras: ["README.md", "LICENSE.md"],
-        skip_code_autolink_to: ["ApiKeys.Repo"]
+        skip_code_autolink_to: ["ApiKeys.Repo"],
+        source_ref: "v#{@version}"
       ],
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
